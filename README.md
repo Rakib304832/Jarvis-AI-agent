@@ -2,7 +2,7 @@
 
 ## 1. What is Jarvis
 
-Jarvis is a small Python personal assistant built around Claude's tool use. In this version you can talk (voice) or type (text): input is accepted from the terminal or from a microphone, replies are always printed as text, and in voice mode they are also spoken aloud. Jarvis can search the web with `tavily-python`, read and write files only inside `workspace/`, and asks for your permission before any file is written. Speech-to-text runs locally with `faster-whisper` (Bengali and English), while text-to-speech uses `gTTS` and `pygame` for playback. The target interpreter is Python 3.12.10.
+Jarvis is a small Python personal assistant built around Claude's tool use. In this version you can talk (voice) or type (text): input is accepted from the terminal or from a microphone, replies are always printed as text, and in voice mode they are also spoken aloud. Jarvis can search the web with `tavily-python`, read and write files only inside `workspace/`, and asks for your permission before any file is written or run. Phase 2 adds `run_code`, which writes a Python script into the workspace and executes it after confirmation. Speech-to-text runs locally with `faster-whisper` (Bengali and English), while text-to-speech uses `gTTS` and `pygame` for playback. The target interpreter is Python 3.12.10.
 
 ## 2. System at a glance
 
@@ -25,8 +25,8 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
        │   MODEL     │                                      │ dispatch()   │
        │   SYSTEM    │                                      └──┬────┬───┬──┘
        └─────────────┘                                         │    │   │
-                                                  web_search ───┘    │   └──► write_file ──► confirm.py ──► workspace/
-                                                     read_file ─────┘
+                                                  web_search ───┘    │   ├──► write_file ──► confirm.py ──► workspace/
+                                                     read_file ─────┘   └──► run_code ──► confirm.py ──► workspace/ ──► Python subprocess
 
   main.py ──(lazy import)──► voice.py ──► record() ──► mic ──► temp .wav ──► speech_to_text() ──► text
   main.py ──(lazy import)──► voice.py ──► speak(answer) ──► gTTS ──► temp .mp3 ──► pygame ──► speakers
@@ -41,8 +41,8 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 | `main.py` | Terminal entry point and mode switch. It reads typed or spoken input, calls `ask()`, prints the reply, and speaks it when voice mode is on. | `agent.py`, `voice.py` (lazy import) | The user, by running `python main.py` |
 | `agent.py` | Core loop that sends the conversation to Claude, runs requested tools, and returns the final text. It keeps `history` for the current process. | `llm.py`, `tools.py` | `main.py` |
 | `llm.py` | Holds the single Anthropic `client`, the `MODEL` name, and the `SYSTEM` prompt. Changing the model means editing this file only. | No project files; uses `anthropic` and `python-dotenv` | `agent.py` |
-| `tools.py` | Defines `TOOL_SCHEMAS`, implements `web_search`, `read_file` and `write_file`, and routes calls through `dispatch()`. It also owns the workspace boundary. | `confirm.py` | `agent.py` |
-| `confirm.py` | Asks a keyboard y/n question before a file is written. Keeping it separate makes the permission policy easy to change. | No project files; uses `input()` | `tools.py` (`write_file`) |
+| `tools.py` | Defines `TOOL_SCHEMAS`, implements `web_search`, `read_file`, `write_file` and `run_code`, and routes calls through `dispatch()`. It also owns the workspace boundary. | `confirm.py` | `agent.py` |
+| `confirm.py` | Asks a keyboard y/n question before a file is written or run. Keeping it separate makes the permission policy easy to change. | No project files; uses `input()` | `tools.py` (`write_file`, `run_code`) |
 | `voice.py` | Records from the microphone, transcribes with Whisper, and speaks replies with gTTS and pygame. | No project files; uses `sounddevice`, `numpy`, `soundfile`, `faster_whisper`, `gTTS`, `pygame` | `main.py` (lazy import) |
 | `requirements.txt` | Lists the nine Python libraries the project needs. | No project files | `pip install -r requirements.txt` |
 | `.env.example` | Template for the API keys and model name. Copy it to `.env` and fill in real values. | No project files | The user, during setup |
@@ -94,7 +94,7 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 
 - `client` — one `anthropic.Anthropic()` instance created at import time.
 - `MODEL` — model name read from `JARVIS_MODEL`, defaulting to `claude-haiku-5-5`.
-- `SYSTEM` — the system prompt that tells Jarvis to answer in Bengali or English, use `web_search` when needed, stay inside `workspace`, and keep answers short.
+- `SYSTEM` — the system prompt that tells Jarvis to answer in Bengali or English, use `web_search` and `run_code` when needed, stay inside `workspace`, and keep answers short.
 
 **Design patterns**
 
@@ -112,6 +112,7 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 - `web_search(query: str) -> str` — searches with `tavily.search(query=query, max_results=5)` and returns titles plus content.
 - `read_file(filename: str) -> str` — reads a UTF-8 file inside `workspace/`.
 - `write_file(filename: str, content: str) -> str` — asks permission, then writes a UTF-8 file inside `workspace/`.
+- `run_code(filename: str, code: str) -> str` — asks permission, writes a Python script inside `workspace/`, runs it with `sys.executable`, and returns the exit code plus output.
 - `dispatch(name: str, args: dict) -> str` — looks up a tool by name, calls it, and turns exceptions into error strings.
 
 **Main data**
@@ -129,7 +130,8 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 
 **Important sections**
 
-- The permission check happens inside `write_file` before `path.write_text(...)`, not in `dispatch()`.
+- The permission check happens inside `write_file` before `path.write_text(...)`, and inside `run_code` before both writing and executing, not in `dispatch()`.
+- `run_code` calls `subprocess.run([sys.executable, str(path)], cwd=WORKSPACE, capture_output=True, text=True, timeout=30)`. No shell is used, and the 30-second timeout prevents a runaway script from hanging the assistant.
 - `web_search` sends only `title` and `content` to the model to keep the context small.
 
 ### confirm.py
@@ -140,7 +142,7 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 
 **Important sections**
 
-- The function is deliberately keyboard-based: even in voice mode, a written confirmation is required before a file write.
+- The function is deliberately keyboard-based: even in voice mode, a written confirmation is required before a file is written or code is run.
 
 ### voice.py
 
@@ -203,6 +205,15 @@ The sandbox directory for Jarvis's files. `tools.py` creates it at import, and `
 6. Otherwise `path.write_text(content, encoding="utf-8")` runs and the success string is returned.
 7. That string becomes a `tool_result` in `history`, so Claude knows whether the write succeeded.
 
+### Example C: "Run a Python script that adds 2 and 3"
+
+1. `agent.py` sends the request with the updated `SYSTEM` prompt from `llm.py`, which mentions `run_code`.
+2. Claude requests `run_code` with a `filename` and the script in `code`.
+3. `tools.run_code()` passes the filename through `_safe_path()`, so a path outside `workspace/` is rejected first.
+4. **Permission happens here**: `run_code` calls `confirm.ask_permission("Write and run '<filename>'?")`. A non-`y` answer returns `"The user did not grant permission, so the code was not run."`
+5. After approval, the script is written with `path.write_text(code, encoding="utf-8")`, then `subprocess.run(...)` executes it with `sys.executable`, `cwd=WORKSPACE`, and `timeout=30`.
+6. `run_code` returns `Exit code: 0` plus any combined stdout/stderr. `agent.py` puts that into `history` as a `tool_result`, and Claude gives the final answer.
+
 ## 6. How voice mode is added
 
 Voice mode is an optional layer around the unchanged text agent. Type `voice` in `main.py` to toggle `voice_on`; from then on, `record()` waits for Enter, starts an `InputStream`, waits for a second Enter to stop, and saves a WAV file. `speech_to_text()` transcribes it and hands the resulting string to `ask()` exactly as if you had typed it. The answer is printed as usual and then passed to `speak()`, which converts it to an MP3 with gTTS and plays it through pygame.
@@ -211,8 +222,9 @@ Voice mode is an optional layer around the unchanged text agent. Type `voice` in
 
 ## 7. Security design
 
-- **Folder boundary**: `WORKSPACE = Path(__file__).parent / "workspace"` and `_safe_path()` use `.resolve()` to ensure `read_file` and `write_file` stay inside `workspace/`. Path tricks such as `../` are rejected with `ValueError`.
-- **Human permission**: every `write_file` call goes through `confirm.ask_permission()` before writing. A refusal returns a plain string and changes nothing.
+- **Folder boundary**: `WORKSPACE = Path(__file__).parent / "workspace"` and `_safe_path()` use `.resolve()` to ensure `read_file`, `write_file` and `run_code` stay inside `workspace/`. Path tricks such as `../` are rejected with `ValueError`.
+- **Human permission**: every `write_file` call goes through `confirm.ask_permission()` before writing, and every `run_code` call goes through it before writing and executing. A refusal returns a plain string and changes nothing.
+- **Execution limits**: `run_code` uses `subprocess.run` with an argument list (no `shell=True`), sets `cwd=WORKSPACE`, captures output, and applies `timeout=30`. This limits accidental damage and runaway scripts, but it is not a full operating-system sandbox.
 - **Errors returned to the model**: `dispatch()` catches exceptions and returns `"Error: ..."` as a tool result. Claude can see what went wrong and try a different filename or tool instead of crashing the assistant.
 - **Secrets out of source**: API keys are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code.
 
@@ -258,10 +270,14 @@ The first voice run downloads the Whisper "small" model automatically, which can
 - Installing `sounddevice` and `pygame` on Windows can require extra system setup.
 - Recording has no wake word: both start and stop are triggered by pressing Enter.
 - `max_tokens=1024` caps the length of each Claude response, which may truncate long answers.
+- `run_code` executes with the privileges of the user running Jarvis. The workspace boundary and permission prompt reduce risk but do not isolate the process from the operating system, network, or environment variables.
+- `run_code` writes the script to disk before running it, so a script file remains in `workspace/` after execution; the tool does not delete it.
+- The `timeout=30` in `run_code` limits wall-clock time only. It does not limit memory, disk usage, or network access.
+- The permission prompt for `run_code` is also keyboard-based, so voice mode still requires the keyboard before code executes.
 
 ## 10. Next steps
 
-- **Phase 2 — Code**: let Jarvis generate and run small scripts in an isolated folder, with the same permission gate before execution.
+- **Phase 2 — Code**: implemented. `run_code` writes a Python script into `workspace/` and runs it with `sys.executable` after `confirm.ask_permission()` approval. Future work could add a stronger OS-level sandbox.
 - **Phase 3 — PC control**: add mouse, keyboard, and application control, guarded by explicit confirmations for every action.
 - **Phase 4 — Calls**: connect Jarvis to voice calls or telephony so it can speak with the user outside the terminal.
 - **Phase 5 — Recharge**: support recharge or payment flows with human approval at every irreversible step.
