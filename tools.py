@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
 from tavily import TavilyClient
 from confirm import ask_permission
@@ -41,6 +43,18 @@ TOOL_SCHEMAS = [
             "required": ["filename", "content"],
         },
     },
+    {
+        "name": "run_code",
+        "description": "Writes a Python script inside workspace and runs it. The user's permission is asked first.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string"},
+                "code": {"type": "string"},
+            },
+            "required": ["filename", "code"],
+        },
+    },
 ]
 
 
@@ -71,11 +85,28 @@ def write_file(filename: str, content: str) -> str:
     return f"'{filename}' has been written."
 
 
+def run_code(filename: str, code: str) -> str:
+    path = _safe_path(filename)
+    if not ask_permission(f"Write and run '{filename}'?"):
+        return "The user did not grant permission, so the code was not run."
+    path.write_text(code, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(path)],
+        cwd=WORKSPACE,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    output = (result.stdout + result.stderr).strip()
+    return f"Exit code: {result.returncode}\n{output}" if output else f"Exit code: {result.returncode}"
+
+
 # A lookup table from name to the real function; Claude names the tool, and this maps it to the function
 TOOL_FUNCTIONS = {
     "web_search": web_search,
     "read_file": read_file,
     "write_file": write_file,
+    "run_code": run_code,
 }
 
 
