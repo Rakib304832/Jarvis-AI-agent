@@ -60,11 +60,13 @@ def _history_to_openai(history):
                 for block in content
                 if getattr(block, "type", None) == "tool_use"
             ]
-            messages.append({
+            message = {
                 "role": "assistant",
                 "content": text or None,
-                "tool_calls": tool_calls or None,
-            })
+            }
+            if tool_calls:
+                message["tool_calls"] = tool_calls
+            messages.append(message)
         elif role == "user" and isinstance(content, list):
             for block in content:
                 if block.get("type") == "tool_result":
