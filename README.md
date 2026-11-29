@@ -1,53 +1,49 @@
-# Jarvis v1 — Text + Voice Assistant
+# Jarvis — Project README
 
 ## 1. What is Jarvis
 
-Jarvis is a small Python personal assistant built around Claude's tool use. In this version you can talk (voice) or type (text): input is accepted from the terminal or from a microphone, replies are always printed as text, and in voice mode they are also spoken aloud. Jarvis can search the web with `tavily-python`, read and write files only inside `workspace/`, and asks for your permission before any file is written or run. Phase 2 adds `run_code`, which writes a Python script into the workspace and executes it after confirmation. Speech-to-text runs locally with `faster-whisper` (Bengali and English), while text-to-speech uses `gTTS` and `pygame` for playback. The target interpreter is Python 3.12.10.
+Jarvis is a small Python personal assistant built around Claude's tool use: you type into the terminal or speak through a microphone, `main.py` passes your text to `agent.py`, and `agent.py` uses the shared client in `llm.py` to talk to Claude, which can request tools implemented in `tools.py`. This version can search the web with `web_search`, read and write files inside `workspace/`, run Python scripts with `run_code`, ask for human approval through `confirm.py` before writing or executing anything, keep a conversation going with in-memory `history`, and speak replies with `voice.py` when voice mode is enabled. All eight files requested for this review (`main.py`, `agent.py`, `llm.py`, `tools.py`, `confirm.py`, `voice.py`, `requirements.txt`, and `.env.example`) are present; none are missing. The real `.env` file is deliberately not present and must be created locally from `.env.example`.
 
 ## 2. System at a glance
 
-```
-  typed text ──────────────────────►┌──────────┐
-  spoken audio ──► voice.py ─text─►│  main.py  │
-                                   └────┬─────┘
-                                        │ ask(user_text)
-                                        ▼
-                                 ┌─────────────┐
-                                 │  agent.py   │
-                                 │  (history)  │
-                                 └──┬───────┬──┘
-                                    │       │
-              ┌─────────────────────┘       └──────────────────────┐
-              ▼                                                    ▼
-       ┌─────────────┐                                     ┌──────────────┐
-       │   llm.py    │───► Anthropic API (Claude)           │   tools.py   │
-       │   client    │                                      │ TOOL_SCHEMAS │
-       │   MODEL     │                                      │ dispatch()   │
-       │   SYSTEM    │                                      └──┬────┬───┬──┘
-       └─────────────┘                                         │    │   │
-                                                  web_search ───┘    │   ├──► write_file ──► confirm.py ──► workspace/
-                                                     read_file ─────┘   └──► run_code ──► confirm.py ──► workspace/ ──► Python subprocess
-
-  main.py ──(lazy import)──► voice.py ──► record() ──► mic ──► temp .wav ──► speech_to_text() ──► text
-  main.py ──(lazy import)──► voice.py ──► speak(answer) ──► gTTS ──► temp .mp3 ──► pygame ──► speakers
+```mermaid
+flowchart TD
+    U([User: typed text or speech]) -->|text| M[main.py]
+    U -->|microphone audio| V[voice.py]
+    V -->|text from speech_to_text| M
+    M -->|ask user_text| A[agent.py]
+    A -->|messages.create with TOOL_SCHEMAS and history| L[llm.py]
+    L -->|Anthropic API request| C[(Claude)]
+    C -->|tool_use blocks| A
+    A -->|dispatch name and input| T[tools.py]
+    T -->|ask_permission for write_file and run_code| P[confirm.py]
+    P -->|y or n| T
+    T -->|web_search| N[(Internet via Tavily)]
+    T -->|read_file, write_file, run_code inside boundary| W[(workspace/)]
+    T -->|tool_result string| A
+    C -->|final text| A
+    A -->|answer string| M
+    M -->|speak answer in voice mode| V
+    V -->|MP3 through gTTS and pygame| S([Speakers])
 ```
 
-`main.py` is the only file that knows about voice mode. `agent.py` never imports `voice.py` — it only receives text and returns text.
+`agent.py` never imports `voice.py`: voice is an optional layer around the text agent, and raw audio never reaches Claude — only the text returned by `speech_to_text()` does.
 
 ## 3. Files and their relationships
 
 | File name | Purpose | Calls which files | Called by which files |
 |---|---|---|---|
-| `main.py` | Terminal entry point and mode switch. It reads typed or spoken input, calls `ask()`, prints the reply, and speaks it when voice mode is on. | `agent.py`, `voice.py` (lazy import) | The user, by running `python main.py` |
-| `agent.py` | Core loop that sends the conversation to Claude, runs requested tools, and returns the final text. It keeps `history` for the current process. | `llm.py`, `tools.py` | `main.py` |
-| `llm.py` | Holds the single Anthropic `client`, the `MODEL` name, and the `SYSTEM` prompt. Changing the model means editing this file only. | No project files; uses `anthropic` and `python-dotenv` | `agent.py` |
-| `tools.py` | Defines `TOOL_SCHEMAS`, implements `web_search`, `read_file`, `write_file` and `run_code`, and routes calls through `dispatch()`. It also owns the workspace boundary. | `confirm.py` | `agent.py` |
-| `confirm.py` | Asks a keyboard y/n question before a file is written or run. Keeping it separate makes the permission policy easy to change. | No project files; uses `input()` | `tools.py` (`write_file`, `run_code`) |
-| `voice.py` | Records from the microphone, transcribes with Whisper, and speaks replies with gTTS and pygame. | No project files; uses `sounddevice`, `numpy`, `soundfile`, `faster_whisper`, `gTTS`, `pygame` | `main.py` (lazy import) |
-| `requirements.txt` | Lists the nine Python libraries the project needs. | No project files | `pip install -r requirements.txt` |
-| `.env.example` | Template for the API keys and model name. Copy it to `.env` and fill in real values. | No project files | The user, during setup |
-| `.gitignore` | Keeps `.env`, `venv/`, `workspace/`, `__pycache__/` and `*.mp3` out of git. | No project files | Git |
-| `workspace/` | The only directory Jarvis is allowed to read from or write to. Created automatically by `tools.py` on import. | No project files | `tools.py` |
+| `main.py` | Terminal entry point and voice/text mode switch; reads input, calls `ask()`, prints the answer, and speaks it when voice mode is on. | `agent.py`, `voice.py` (lazy imports of `record`, `speech_to_text`, `speak`) | The user, by running `python main.py` |
+| `agent.py` | Runs the tool-use loop, keeps `history`, and returns the final text for one user turn. | `llm.py`, `tools.py` | `main.py` |
+| `llm.py` | Owns the single `client`, the `MODEL` name, and the `SYSTEM` prompt used for every Claude request. | No project files; uses `anthropic` and `python-dotenv`, and sends requests to the Anthropic API (Claude) | `agent.py` |
+| `tools.py` | Declares `TOOL_SCHEMAS`, implements `web_search`, `read_file`, `write_file`, and `run_code`, and dispatches tool calls; it also owns the workspace boundary. | `confirm.py` | `agent.py` |
+| `confirm.py` | Asks a keyboard `y`/`n` question before a file is written or code is run. | No project files; uses `input()` | `tools.py` (`write_file`, `run_code`) |
+| `voice.py` | Records microphone audio, transcribes it with Whisper, and speaks replies with gTTS and pygame. | No project files; uses `sounddevice`, `numpy`, `soundfile`, `faster_whisper`, `gTTS`, and `pygame` | `main.py` (lazy import) |
+| `requirements.txt` | Lists the nine Python libraries the project needs. | No project files | `python -m pip install -r requirements.txt` |
+| `.env.example` | Template for `ANTHROPIC_API_KEY`, `TAVILY_API_KEY`, and `JARVIS_MODEL`. | No project files | The user, during setup |
+| `.gitignore` | Keeps `.env`, `venv/`, `workspace/`, `__pycache__/`, and `*.mp3` out of git. | No project files | Git |
+| `workspace/` | The only directory Jarvis is allowed to read from or write to; created by `tools.py` on import. | No project files | `tools.py` |
+| `README.md` | This documentation; it explains the flow, the code, setup, and limitations without changing any source file. | No project files | Readers of the repository |
 
 ## 4. Details of each file
 
@@ -55,102 +51,110 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 
 **Main functions**
 
-- `main()` — runs the terminal loop: read input, handle the `voice` and `exit` commands, call `ask()`, print the answer, and speak it when voice mode is on.
+- `main()` — runs the terminal loop: read typed or spoken input, handle `exit` and `voice`, call `ask(user_text)`, print the answer, and call `speak(answer)` only when voice mode is on.
 
 **Design patterns**
 
-- **Lazy import**: `from voice import record, speech_to_text` and `from voice import speak` appear inside the loop, not at the top of the file. `voice.py` loads a Whisper model at import time, which is slow, so text-only users never pay that cost.
+- **Lazy import**: `from voice import record, speech_to_text` and `from voice import speak` are inside the loop, not at module level, so text-only sessions avoid loading the heavy model in `voice.py`.
+- **Mode flag / command switch**: `voice_on` toggles on the literal input `voice`; `exit` breaks the loop and empty input is skipped.
 
 **Important sections**
 
-- `load_dotenv()` is called here, but only after the module-level imports have already run. The actual early environment load comes from `llm.py` (see Known limitations).
-- The `voice` command toggles `voice_on`; the `exit` command breaks the loop. Empty input is skipped with `continue`.
+- `load_dotenv()` runs at module level, after `from agent import ask`; `llm.py` also loads the environment during that import chain.
+- In voice mode the input sequence is `speech_to_text(record())`; in text mode it is `input("You: ").strip()`.
+- `ask(user_text)` is called for every non-empty, non-command input, and the returned string is printed as `Jarvis: {answer}`.
 
 ### agent.py
 
-**Main functions**
+**Main functions and state**
 
-- `ask(user_text: str) -> str` — performs one full user turn, including any number of tool calls, and returns the final text.
-
-**Main state**
-
-- `history: list` — module-level conversation history shared by every call to `ask()` in the current process.
+- `ask(user_text: str) -> str` — performs one complete user turn, including any number of tool calls, and returns the final text.
+- `history: list` — module-level list shared by all calls to `ask()` in the current process.
 
 **Design patterns**
 
-- **Agent loop**: `while True` repeatedly calls `client.messages.create(...)` until Claude stops asking for tools.
-- **Tool result chaining**: each `tool_use` block is answered with a `tool_result` block carrying the same `tool_use_id`, appended to `history` as a user message.
+- **Agent loop**: `while True` calls `client.messages.create(...)` again and again until Claude stops requesting tools.
+- **Tool result chaining**: every `tool_use` block is answered with a `tool_result` carrying the same `tool_use_id`, appended to `history` as a user message.
+- **In-memory conversation state**: `history` gives context to later turns, but is not saved to disk.
 
 **Important sections**
 
-- The user message is appended before the first Claude call.
-- The assistant's `response.content` is appended to `history` before checking `stop_reason`; otherwise Claude loses the tool requests from its own context.
-- If `stop_reason != "tool_use"`, the text blocks are joined and returned as the final answer.
-- Several tool requests in one response are all dispatched, and their results are appended together in one user message.
+- The user message is appended to `history` before the first Claude call.
+- `response.content` is appended as an assistant message before checking `response.stop_reason`; otherwise Claude would lose its own tool requests from the context.
+- If `response.stop_reason != "tool_use"`, the text blocks are joined with `"".join(b.text for b in response.content if b.type == "text")` and returned.
+- Several `tool_use` blocks in one response are all run through `dispatch(block.name, block.input)`, and their results are appended together in one user message.
 
 ### llm.py
 
 **Main objects**
 
-- `client` — one `anthropic.Anthropic()` instance created at import time.
-- `MODEL` — model name read from `JARVIS_MODEL`, defaulting to `claude-haiku-5-5`.
-- `SYSTEM` — the system prompt that tells Jarvis to answer in Bengali or English, use `web_search` and `run_code` when needed, stay inside `workspace`, and keep answers short.
+- `client` — a single `anthropic.Anthropic()` instance created at import time.
+- `MODEL` — model name from `JARVIS_MODEL`, defaulting to `claude-haiku-5-5`.
+- `SYSTEM` — the shared system prompt asking Jarvis to reply in Bengali or English, use `web_search` and `run_code` when needed, stay inside `workspace`, and keep answers short.
 
 **Design patterns**
 
-- **Client singleton**: one client is shared by every request from `agent.py` instead of opening a new connection per question.
+- **Client singleton**: one client instance is reused for every request instead of creating a new connection per question.
+- **Centralized configuration**: model and prompt live in one file, so `agent.py` does not hard-code them.
 
 **Important sections**
 
-- `load_dotenv()` runs at import, before `client` is created and before `tools.py` reads `TAVILY_API_KEY`.
+- `load_dotenv()` runs at import, before `client` is created. `agent.py` imports `llm.py` before `tools.py`, so `TAVILY_API_KEY` is loaded before `tools.py` creates `TavilyClient`.
 
 ### tools.py
 
 **Main functions**
 
-- `_safe_path(filename: str) -> Path` — resolves a filename and rejects any path outside `WORKSPACE`.
-- `web_search(query: str) -> str` — searches with `tavily.search(query=query, max_results=5)` and returns titles plus content.
+- `_safe_path(filename: str) -> Path` — resolves a filename and rejects a path outside `WORKSPACE`.
+- `web_search(query: str) -> str` — calls `tavily.search(query=query, max_results=5)` and returns titles plus content.
 - `read_file(filename: str) -> str` — reads a UTF-8 file inside `workspace/`.
 - `write_file(filename: str, content: str) -> str` — asks permission, then writes a UTF-8 file inside `workspace/`.
 - `run_code(filename: str, code: str) -> str` — asks permission, writes a Python script inside `workspace/`, runs it with `sys.executable`, and returns the exit code plus output.
-- `dispatch(name: str, args: dict) -> str` — looks up a tool by name, calls it, and turns exceptions into error strings.
+- `dispatch(name: str, args: dict) -> str` — looks up a tool, calls it, and converts exceptions into error strings.
 
 **Main data**
 
 - `WORKSPACE` — `Path(__file__).parent / "workspace"`, created with `mkdir(exist_ok=True)`.
-- `tavily` — `TavilyClient` built from `TAVILY_API_KEY`.
+- `tavily` — a `TavilyClient` built from `TAVILY_API_KEY`.
 - `TOOL_SCHEMAS` — the tool definitions sent to Claude.
 - `TOOL_FUNCTIONS` — the registry mapping tool names to real functions.
 
 **Design patterns**
 
-- **Tool registry / dispatch table**: `TOOL_SCHEMAS` describes the tools to the model; `TOOL_FUNCTIONS` maps a name to a Python function. Both must be updated together when adding a tool.
-- **Path sandboxing**: `_safe_path()` calls `.resolve()` so tricks such as `../secret.txt` are rejected.
-- **Errors as data**: `dispatch()` catches any exception and returns `"Error: ..."` as a normal tool result, so Claude can react instead of the program crashing.
+- **Tool registry / dispatch table**: `TOOL_SCHEMAS` describes tools to the model and `TOOL_FUNCTIONS` maps a name to a Python function; both must be updated together when adding a tool.
+- **Path sandboxing**: `_safe_path()` uses `.resolve()` so paths such as `../secret.txt` are rejected.
+- **Errors as data**: `dispatch()` catches `Exception` and returns `"Error: ..."` as a normal tool result, so Claude can react instead of the assistant crashing.
+- **Permission gate at the call site**: `confirm.ask_permission()` is called inside `write_file` and `run_code`, not inside `dispatch()`.
 
 **Important sections**
 
-- The permission check happens inside `write_file` before `path.write_text(...)`, and inside `run_code` before both writing and executing, not in `dispatch()`.
-- `run_code` calls `subprocess.run([sys.executable, str(path)], cwd=WORKSPACE, capture_output=True, text=True, timeout=30)`. No shell is used, and the 30-second timeout prevents a runaway script from hanging the assistant.
-- `web_search` sends only `title` and `content` to the model to keep the context small.
+- `WORKSPACE.mkdir(exist_ok=True)` and `TavilyClient(...)` run at import time.
+- `_safe_path()` checks `WORKSPACE.resolve() not in path.parents and path != WORKSPACE.resolve()`, which allows files inside the workspace (and the workspace directory itself) only.
+- `write_file` calls `ask_permission(f"Write to '{filename}'?")` before `path.write_text(content, encoding="utf-8")`.
+- `run_code` calls `ask_permission(f"Write and run '{filename}'?")`, writes the script, then uses `subprocess.run([sys.executable, str(path)], cwd=WORKSPACE, capture_output=True, text=True, timeout=30)`; no shell is used.
+- `web_search` sends only `title` and `content` from each result to the model to keep the context small.
 
 ### confirm.py
 
 **Main functions**
 
-- `ask_permission(question: str) -> bool` — prints a `⚠️` prompt, reads the keyboard answer, and returns `True` only for `y` or `yes`.
+- `ask_permission(question: str) -> bool` — prints a `⚠️` prompt, reads the keyboard answer with `input()`, and returns `True` only for `y` or `yes`.
+
+**Design patterns**
+
+- **Human in the loop**: a single dedicated function is the approval gate for every file write and code execution.
 
 **Important sections**
 
-- The function is deliberately keyboard-based: even in voice mode, a written confirmation is required before a file is written or code is run.
+- The check is deliberately keyboard-based: even in voice mode, approval must be typed rather than spoken.
 
 ### voice.py
 
 **Main functions**
 
-- `record() -> str` — waits for Enter, records microphone chunks through a nested `callback`, writes a 16 kHz WAV file in the temp folder, and returns its path.
+- `record() -> str` — waits for Enter, collects microphone chunks in a nested `callback`, writes a 16 kHz WAV file in the temp folder, and returns its path.
 - `speech_to_text(wav_path: str) -> str` — transcribes with `language=None` so Whisper detects Bengali or English, then joins the segments.
-- `speak(text: str) -> None` — chooses `bn` or `en` for gTTS from the presence of Bengali characters, saves an MP3, plays it with `pygame`, and waits until playback finishes.
+- `speak(text: str) -> None` — chooses `bn` or `en` for gTTS based on Bengali characters, saves an MP3, plays it with `pygame`, and waits until playback finishes.
 
 **Main data**
 
@@ -159,81 +163,87 @@ Jarvis is a small Python personal assistant built around Claude's tool use. In t
 
 **Design patterns**
 
-- **One-time model load**: `_whisper` is created once at module import instead of on every sentence.
-- **Lazy import from `main.py`**: the expensive import happens only when voice mode is used.
+- **One-time model load**: `_whisper` is created once at module import rather than once per sentence.
+- **Lazy import from `main.py`**: the expensive import happens only when voice mode is first enabled.
+- **Streaming callback**: the nested `callback` appends small `indata.copy()` chunks to `frames`, which are combined with `np.concatenate(frames)`.
 
 **Important sections**
 
-- The nested `callback` collects small microphone chunks into `frames`; `np.concatenate(frames)` produces the final audio.
+- `record()` uses two `input()` prompts (start and stop) and `sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=callback)`.
 - `pygame.mixer.init()` runs at import time.
-- `speak()` polls `pygame.mixer.music.get_busy()` so replies do not overlap.
+- `speak()` saves to `jarvis_reply.mp3` in `tempfile.gettempdir()` and polls `pygame.mixer.music.get_busy()` with `pygame.time.wait(100)` so replies do not overlap.
 
 ### requirements.txt
 
-Declares `anthropic`, `tavily-python`, `python-dotenv`, `faster-whisper`, `sounddevice`, `numpy`, `soundfile`, `gTTS`, and `pygame`. Install them with `python -m pip install -r requirements.txt`.
+Declares `anthropic`, `tavily-python`, `python-dotenv`, `faster-whisper`, `sounddevice`, `numpy`, `soundfile`, `gTTS`, and `pygame`. No versions are pinned, so installs follow whatever the package index resolves.
 
 ### .env.example
 
-Template containing `ANTHROPIC_API_KEY`, `TAVILY_API_KEY`, and `JARVIS_MODEL`. Copy it to `.env` and replace the placeholder values; `.env` is git-ignored.
+Template containing `ANTHROPIC_API_KEY`, `TAVILY_API_KEY`, and `JARVIS_MODEL`. Copy it to `.env`, replace the placeholders with real values, and keep `.env` out of git.
 
 ### .gitignore
 
-Ignores `.env`, `venv/`, `workspace/`, `__pycache__/`, and `*.mp3` so keys, generated audio, and dependencies are never committed.
+Ignores `.env`, `venv/`, `workspace/`, `__pycache__/`, and `*.mp3`, so keys, generated files, and caches are not committed.
 
 ### workspace/
 
-The sandbox directory for Jarvis's files. `tools.py` creates it at import, and `_safe_path()` restricts every read and write to this location.
+The sandbox directory for Jarvis's files. `tools.py` creates it on import and `_safe_path()` limits every `read_file`, `write_file`, and `run_code` path to this location.
+
+### README.md
+
+This file: documentation of the flow, the code, setup, security, and limitations. It does not change or add comments in any source file.
 
 ## 5. Full request walkthrough
 
-### Example A: "What is today's news in Bangladesh?"
+### Example A: "What is today's news?"
 
-1. `main.py` reads the line with `input()` and calls `ask(user_text)`.
-2. `agent.py` appends the user message to `history`, then calls `client.messages.create()` with `MODEL`, `SYSTEM`, `TOOL_SCHEMAS`, and `history`.
-3. Claude returns a `tool_use` block for `web_search`. `agent.py` appends the assistant block to `history`, sees `stop_reason == "tool_use"`, and calls `dispatch("web_search", {...})`.
-4. `tools.dispatch` looks the name up in `TOOL_FUNCTIONS` and runs `web_search`, which calls `tavily.search(query=query, max_results=5)` and returns titles plus content.
-5. `agent.py` wraps that string in a `tool_result` with the matching `tool_use_id`, appends it to `history` as a user message, and loops. Claude now sees the result and returns final text.
-6. `main.py` prints the text. If `voice_on` is true, it calls `voice.speak(answer)`.
+1. `main.py` reads the line with `input("You: ").strip()` and calls `ask(user_text)`.
+2. `agent.py` appends `{"role": "user", "content": user_text}` to `history`, then calls `client.messages.create(...)` using `MODEL`, `SYSTEM`, `TOOL_SCHEMAS`, and `history` from `llm.py` and `tools.py`.
+3. Claude returns a `tool_use` block for `web_search`. `agent.py` appends the assistant `response.content` to `history`, sees `stop_reason == "tool_use"`, and calls `dispatch("web_search", block.input)`.
+4. `tools.dispatch` finds `web_search` in `TOOL_FUNCTIONS` and calls `web_search(query)`, which runs `tavily.search(query=query, max_results=5)` and returns joined titles and content from the internet.
+5. `agent.py` wraps that string in a `tool_result` with the matching `tool_use_id`, appends it to `history` as a user message, and loops. Claude now sees the search result and returns final text.
+6. `main.py` prints `Jarvis: {answer}`. If `voice_on` is true, it also calls `voice.speak(answer)`.
 
 ### Example B: "Write one line into workspace/notes.txt"
 
-1. Steps 1–3 are the same, but Claude requests `write_file`.
-2. `dispatch` runs `tools.write_file(filename, content)`.
-3. `_safe_path(filename)` calls `.resolve()` and rejects a path outside `WORKSPACE`, so `../secret.txt` would fail here.
-4. **Permission happens here**: `write_file` calls `confirm.ask_permission("Write to 'notes.txt'?")`.
-5. `confirm.py` prints the `⚠️` prompt and reads from the keyboard. If the answer is not `y`/`yes`, `write_file` returns `"The user did not grant permission, so the file was not written."` and no file is touched.
-6. Otherwise `path.write_text(content, encoding="utf-8")` runs and the success string is returned.
-7. That string becomes a `tool_result` in `history`, so Claude knows whether the write succeeded.
+1. Steps 1–3 are the same, but Claude requests `write_file` with `filename` and `content`.
+2. `tools.dispatch` calls `write_file(filename, content)`.
+3. `_safe_path(filename)` calls `.resolve()` and rejects a path outside `WORKSPACE`, so `../secret.txt` fails here with `ValueError` (which `dispatch()` turns into an error string).
+4. **Permission happens here**: `write_file` calls `confirm.ask_permission("Write to 'notes.txt'?")` before any write.
+5. `confirm.py` prints the `⚠️` prompt and reads the keyboard. Without `y`/`yes`, `write_file` returns `"The user did not grant permission, so the file was not written."` and no file is touched.
+6. With approval, `path.write_text(content, encoding="utf-8")` runs and `"'notes.txt' has been written."` is returned.
+7. `agent.py` puts that string into `history` as a `tool_result`, and Claude produces the final answer that `main.py` prints.
 
 ### Example C: "Run a Python script that adds 2 and 3"
 
-1. `agent.py` sends the request with the updated `SYSTEM` prompt from `llm.py`, which mentions `run_code`.
+1. `agent.py` sends the request with the `SYSTEM` prompt from `llm.py`, which mentions `run_code`.
 2. Claude requests `run_code` with a `filename` and the script in `code`.
-3. `tools.run_code()` passes the filename through `_safe_path()`, so a path outside `workspace/` is rejected first.
-4. **Permission happens here**: `run_code` calls `confirm.ask_permission("Write and run '<filename>'?")`. A non-`y` answer returns `"The user did not grant permission, so the code was not run."`
-5. After approval, the script is written with `path.write_text(code, encoding="utf-8")`, then `subprocess.run(...)` executes it with `sys.executable`, `cwd=WORKSPACE`, and `timeout=30`.
-6. `run_code` returns `Exit code: 0` plus any combined stdout/stderr. `agent.py` puts that into `history` as a `tool_result`, and Claude gives the final answer.
+3. `run_code` passes the filename through `_safe_path()` first.
+4. **Permission happens here**: `run_code` calls `confirm.ask_permission("Write and run '<filename>'?")` before writing and executing. A refusal returns `"The user did not grant permission, so the code was not run."`
+5. After approval, the script is written and `subprocess.run(...)` executes it with `cwd=WORKSPACE` and `timeout=30`. The returned string contains `Exit code:` plus combined stdout/stderr.
+6. `agent.py` appends that as a `tool_result` and Claude gives the final answer.
 
 ## 6. How voice mode is added
 
-Voice mode is an optional layer around the unchanged text agent. Type `voice` in `main.py` to toggle `voice_on`; from then on, `record()` waits for Enter, starts an `InputStream`, waits for a second Enter to stop, and saves a WAV file. `speech_to_text()` transcribes it and hands the resulting string to `ask()` exactly as if you had typed it. The answer is printed as usual and then passed to `speak()`, which converts it to an MP3 with gTTS and plays it through pygame.
+Voice mode is an optional layer around the unchanged text agent. Typing `voice` in `main.py` toggles `voice_on`; from then on, `record()` waits for Enter, opens an `InputStream`, waits for a second Enter to stop, and saves a WAV file in the temp folder. `speech_to_text()` transcribes it and the resulting string goes to `ask(user_text)` exactly as if it had been typed. The answer is printed as usual and then passed to `speak()`, which creates an MP3 with gTTS and plays it through pygame.
 
-`main.py` uses lazy imports for `voice.py` because that module creates `_whisper` and calls `pygame.mixer.init()` at import time. Loading the Whisper "small" model takes several seconds, so text-only sessions would otherwise start slowly. The rest of the system — `agent.py`, `llm.py`, `tools.py`, `confirm.py` — has no dependency on voice and needs no changes.
+`main.py` uses lazy imports for `voice.py` because that module creates `_whisper` and calls `pygame.mixer.init()` at import time. Loading the Whisper `"small"` model takes several seconds, so text-only users would otherwise pay that cost at startup. `agent.py`, `llm.py`, `tools.py`, and `confirm.py` have no voice dependency and need no changes.
 
 ## 7. Security design
 
-- **Folder boundary**: `WORKSPACE = Path(__file__).parent / "workspace"` and `_safe_path()` use `.resolve()` to ensure `read_file`, `write_file` and `run_code` stay inside `workspace/`. Path tricks such as `../` are rejected with `ValueError`.
-- **Human permission**: every `write_file` call goes through `confirm.ask_permission()` before writing, and every `run_code` call goes through it before writing and executing. A refusal returns a plain string and changes nothing.
-- **Execution limits**: `run_code` uses `subprocess.run` with an argument list (no `shell=True`), sets `cwd=WORKSPACE`, captures output, and applies `timeout=30`. This limits accidental damage and runaway scripts, but it is not a full operating-system sandbox.
-- **Errors returned to the model**: `dispatch()` catches exceptions and returns `"Error: ..."` as a tool result. Claude can see what went wrong and try a different filename or tool instead of crashing the assistant.
-- **Secrets out of source**: API keys are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code.
+- **Folder boundary**: `WORKSPACE = Path(__file__).parent / "workspace"` and `_safe_path()` call `.resolve()` so `read_file`, `write_file`, and `run_code` stay inside `workspace/`; paths such as `../secret.txt` are rejected with `ValueError`.
+- **Human permission**: `write_file` and `run_code` call `confirm.ask_permission()` before touching the filesystem or starting a process. A refusal returns a plain string and changes nothing.
+- **Execution limits**: `run_code` uses `subprocess.run` with an argument list (no `shell=True`), sets `cwd=WORKSPACE`, captures output, and applies `timeout=30`. This is not a full operating-system sandbox.
+- **Errors returned to the model**: `dispatch()` catches exceptions and returns `"Error: ..."` as a tool result. Claude can see what went wrong and try a different filename or tool instead of the assistant crashing.
+- **Secrets out of source**: API keys are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code or in `.env.example`.
 
 ## 8. Setup
 
-Run these commands in Windows PowerShell from the `jarvis/` folder:
+Run these commands in Windows PowerShell from the folder containing `main.py` (in this checkout: `F:\Jarvis ai agent\jarvis`):
 
 ```powershell
-py -3.12 -m venv venv
+cd "F:\Jarvis ai agent\jarvis"
+py -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
@@ -243,7 +253,7 @@ python main.py
 
 If PowerShell blocks the activation script, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first.
 
-Fill `.env` with:
+Fill `.env` with real values:
 
 ```
 ANTHROPIC_API_KEY=your_real_anthropic_key
@@ -251,34 +261,34 @@ TAVILY_API_KEY=your_real_tavily_key
 JARVIS_MODEL=claude-haiku-5-5
 ```
 
-The first voice run downloads the Whisper "small" model automatically, which can take a while.
+`ANTHROPIC_API_KEY` is used by `anthropic.Anthropic()` in `llm.py`, and `TAVILY_API_KEY` is used by `TavilyClient` in `tools.py`. If `JARVIS_MODEL` is unset, `llm.py` falls back to `claude-haiku-5-5`. The first voice run downloads the Whisper `"small"` model automatically.
 
 ## 9. Known limitations
 
-- The original folder was empty; this project and this README were created from the code and specifications supplied in the request. `.env.example` was missing from that specification and was reconstructed from the `.env` snippet, and `.env` itself was never created because real keys must be supplied by the user.
-- Local verification used Python 3.14.7, while the requested target is Python 3.12.10. The setup commands above target 3.12.10.
-- `JARVIS_MODEL=claude-haiku-5-5` should be checked against a currently valid Anthropic model ID before the first run.
-- Replies are spoken only when `voice_on` is true in `main.py`. In text mode the answer is printed but not spoken, despite the general description that replies come both as text and speech.
-- `confirm.py` uses `input()`, so the permission prompt still needs the keyboard even in voice mode. This is intentional but worth remembering.
-- `gTTS` requires internet access; there is no offline text-to-speech fallback such as Piper.
-- Whisper "small" can be slow on CPU. Change `"small"` to `"base"` in `voice.py` if needed.
-- Using laptop speakers and a microphone together can cause echo; headphones are recommended.
-- `history` is a module-level list in `agent.py`, so it lasts only for the current session and is lost when the process exits. There is no persistent memory.
-- Environment loading order is subtle: `agent.py` imports `llm.py` before `tools.py`, so `load_dotenv()` in `llm.py` runs before `tools.py` builds `TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))`. The `load_dotenv()` call in `main.py` happens after imports. Reordering these imports could break the search tool.
-- `TOOL_SCHEMAS` and `TOOL_FUNCTIONS` are maintained separately; forgetting to update either one produces a missing tool or an `"Error: ..."` result from `dispatch()`.
-- `voice.py` calls `pygame.mixer.init()` at import, so a machine without a working audio device may fail when voice mode is first enabled.
-- Installing `sounddevice` and `pygame` on Windows can require extra system setup.
-- Recording has no wake word: both start and stop are triggered by pressing Enter.
-- `max_tokens=1024` caps the length of each Claude response, which may truncate long answers.
-- `run_code` executes with the privileges of the user running Jarvis. The workspace boundary and permission prompt reduce risk but do not isolate the process from the operating system, network, or environment variables.
-- `run_code` writes the script to disk before running it, so a script file remains in `workspace/` after execution; the tool does not delete it.
-- The `timeout=30` in `run_code` limits wall-clock time only. It does not limit memory, disk usage, or network access.
-- The permission prompt for `run_code` is also keyboard-based, so voice mode still requires the keyboard before code executes.
+- `confirm.py` uses `input()`, so the permission prompt still needs the keyboard even in voice mode; this is intentional but easy to forget.
+- `gTTS` requires internet access, and there is no offline text-to-speech fallback. Whisper `"small"` can be slow on CPU; `"base"` is suggested in the source comment as an alternative.
+- `history` is a module-level list in `agent.py`, so conversation history lasts only for the current session and is lost when the process exits; there is no persistent memory.
+- The string `claude-haiku-5-5` used as the default `MODEL` should be checked against a currently valid Anthropic model ID before the first run; the code does not validate it.
+- `requirements.txt` pins no versions and declares no Python version, so compatibility with a specific interpreter (for example Python 3.12.10) is not enforced anywhere in the project.
+- Environment loading depends on import order: `agent.py` imports `llm.py` before `tools.py`, so `load_dotenv()` in `llm.py` runs before `TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))` is built. The `load_dotenv()` in `main.py` runs after its imports. Reordering these imports could leave `TAVILY_API_KEY` unset.
+- `TOOL_SCHEMAS` and `TOOL_FUNCTIONS` are maintained separately. Forgetting either one produces a tool the model cannot call, or an `"Error: ..."` result from `dispatch()` for an unknown name.
+- The agent loop has no maximum iteration count or API error handling in `ask()`; repeated `tool_use` responses could keep it running, and API exceptions propagate to `main.py`.
+- `max_tokens=1024` caps each Claude response, and any `stop_reason` other than `"tool_use"` (for example a token limit) is treated as a final answer, possibly truncated.
+- `dispatch()` catches all `Exception`s broadly, so tracebacks are hidden and the model receives only `"Error: ..."`; this can hide bugs and cause retries.
+- `web_search` assumes each Tavily result has `title` and `content` keys and that the response has `results`; a different response shape raises an error that `dispatch()` converts to a string.
+- `TavilyClient` is created at import time from `TAVILY_API_KEY`; a missing key may cause a failure before the assistant is ready.
+- `run_code` executes with the privileges of the user running Jarvis. `_safe_path()` and `confirm.py` reduce risk but do not isolate the process from the operating system, environment variables, disk, or network; `timeout=30` limits wall-clock time only.
+- `run_code` leaves the generated script in `workspace/` after execution; nothing deletes it.
+- `voice.py` calls `pygame.mixer.init()` at import, so a machine without a working audio device may fail when voice mode is first enabled; `sounddevice` and `pygame` can also need extra setup on Windows.
+- Recording has no wake word: both start and stop are triggered by pressing Enter. Using speakers and a microphone together can cause echo; headphones are recommended.
+- `record()` and `speak()` use fixed filenames (`jarvis_input.wav`, `jarvis_reply.mp3`) in `tempfile.gettempdir()` and do not clean them up; concurrent runs could overwrite each other's audio.
+- Replies are spoken only when `voice_on` is true; in text mode the answer is printed but not spoken.
+- This checkout has a nested layout: the source files are inside the `jarvis/` git repository, while the parent folder tracks `jarvis` as a gitlink without a `.gitmodules` entry. Commits and the push described here apply to the inner repository; the parent gitlink is not updated by them.
 
 ## 10. Next steps
 
-- **Phase 2 — Code**: implemented. `run_code` writes a Python script into `workspace/` and runs it with `sys.executable` after `confirm.ask_permission()` approval. Future work could add a stronger OS-level sandbox.
-- **Phase 3 — PC control**: add mouse, keyboard, and application control, guarded by explicit confirmations for every action.
+- **Phase 2 — Code**: already implemented as `run_code` with a workspace path check and `confirm.ask_permission()` approval. Remaining work could add a stronger OS-level sandbox, cleanup of generated scripts, and limits beyond `timeout=30`.
+- **Phase 3 — PC control**: add mouse, keyboard, and application control, with explicit confirmation before every action.
 - **Phase 4 — Calls**: connect Jarvis to voice calls or telephony so it can speak with the user outside the terminal.
 - **Phase 5 — Recharge**: support recharge or payment flows with human approval at every irreversible step.
-- **Phase 6 — Memory**: replace the in-memory `history` with persistent storage and retrieval so Jarvis remembers across sessions.
+- **Phase 6 — Memory**: replace the in-memory `history` in `agent.py` with persistent storage and retrieval so Jarvis remembers across sessions.
