@@ -327,6 +327,7 @@ Groq's published free limits (November 2026) for `qwen/qwen3.8-27b`, `openai/gpt
 - The default `MODEL` value `qwen/qwen3.8-27b` supports parallel tool calls. `openai/gpt-oss-20b` is faster but does not support parallel tool use. A custom `JARVIS_MODEL` value is not validated before the first request.
 - Groq rate limits are per model and shared by the whole organization; HTTP 429 is still possible during bursts. `agent.py` retries 429 responses up to 3 times with short backoff, then returns a plain `"Error: ..."` string.
 - `requirements.txt` pins no versions and declares no Python version. `pygame-ce` is used instead of `pygame` because `pygame` 2.6.1 failed to build on Python 3.14 in this checkout.
+- `faster-whisper 1.2.1` expects `av.open(..., metadata_errors="ignore")`, which `av 19.x` removed. `voice.transcribe()` therefore reads the WAV with `soundfile` and passes a float32 NumPy array straight to Whisper, bypassing that decoder without downgrading `av`.
 - `TOOL_SCHEMAS` and `TOOL_FUNCTIONS` are maintained separately. Forgetting either one produces a tool the model cannot call, or an `"Error: ..."` result from `dispatch()` for an unknown name.
 - The agent loop is capped at `MAX_TOOL_TURNS = 8`. A request that legitimately needs more rounds returns "Jarvis stopped after too many tool calls. Please try a smaller request." and the partial tool results stay in `history`.
 - `max_tokens=1024` caps each Groq response, and any `stop_reason` other than `"tool_use"` (for example a token limit) is treated as a final answer, possibly truncated.

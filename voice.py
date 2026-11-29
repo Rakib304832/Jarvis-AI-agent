@@ -4,7 +4,14 @@ import queue
 import re
 import tempfile
 import time
+import warnings
 from pathlib import Path
+
+# Keep voice-mode output clean on Python 3.14 / Windows.
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+warnings.filterwarnings("ignore", message="`torch.jit.load` is not supported.*")
+warnings.filterwarnings("ignore", message="`huggingface_hub` cache-system uses symlinks.*")
+warnings.filterwarnings("ignore", message="You are sending unauthenticated requests.*")
 
 import numpy as np
 import pygame
@@ -78,7 +85,11 @@ class _Vad:
             try:
                 pcm = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16)
                 tensor = self.torch.from_numpy(pcm)
-                return float(self.model(tensor, SAMPLE_RATE)) >= 0.5
+                with self.torch.no_grad():
+                    probability = self.model(tensor, SAMPLE_RATE)
+                if hasattr(probability, "detach"):
+                    probability = probability.detach()
+                return float(probability) >= 0.5
             except Exception:
                 self.model = None  # fall back for the rest of this session
         rms = float(np.sqrt(np.mean(np.square(frame))))
@@ -162,9 +173,22 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
 def transcribe(wav_path, short=False):
     if not wav_path:
         return ""
+    # faster-whisper 1.2.1 calls av.open(..., metadata_errors="ignore"), but av 19.x
+    # removed that argument. Passing a float32 array skips that decoder entirely.
+    try:
+        audio, sample_rate = sf.read(wav_path, dtype="float32")
+    except Exception as exc:
+        print(f"  Audio read error: {exc}")
+        return ""
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sample_rate != SAMPLE_RATE and len(audio) > 1:
+        count = max(1, int(round(len(audio) * SAMPLE_RATE / sample_rate)))
+        positions = np.linspace(0, len(audio) - 1, count)
+        audio = np.interp(positions, np.arange(len(audio)), audio).astype("float32")
     model = _get_wake_model() if short else _whisper
     try:
-        segments, _ = model.transcribe(wav_path, language=None, beam_size=1 if short else 5)
+        segments, _ = model.transcribe(audio, language=None, beam_size=1 if short else 5)
         return " ".join(segment.text.strip() for segment in segments).strip()
     except Exception as exc:
         print(f"  Transcription error: {exc}")
