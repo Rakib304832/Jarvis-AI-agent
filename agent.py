@@ -3,19 +3,23 @@ from tools import TOOL_SCHEMAS, dispatch
 
 # Conversation history builds up here, so Jarvis remembers earlier messages in the next question
 history: list = []
+MAX_TOOL_TURNS = 8
 
 
 def ask(user_text: str) -> str:
     history.append({"role": "user", "content": user_text})
 
-    while True:
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=1024,
-            system=SYSTEM,
-            tools=TOOL_SCHEMAS,
-            messages=history,
-        )
+    for _ in range(MAX_TOOL_TURNS):
+        try:
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=1024,
+                system=SYSTEM,
+                tools=TOOL_SCHEMAS,
+                messages=history,
+            )
+        except Exception as e:
+            return f"Error: {e}"
         # The assistant's reply (including tool requests) must be kept in history; otherwise Claude loses context on the next step
         history.append({"role": "assistant", "content": response.content})
 
@@ -35,3 +39,5 @@ def ask(user_text: str) -> str:
                     "content": output,
                 })
         history.append({"role": "user", "content": results})
+
+    return "Jarvis stopped after too many tool calls. Please try a smaller request."
