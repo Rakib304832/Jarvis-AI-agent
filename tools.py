@@ -13,10 +13,7 @@ WORKSPACE.mkdir(exist_ok=True)
 load_dotenv()
 
 api_key = os.getenv("TAVILY_API_KEY")
-if not api_key:
-    raise RuntimeError("TAVILY_API_KEY is not set")
-
-tavily = TavilyClient(api_key=api_key)
+tavily = TavilyClient(api_key=api_key) if api_key else None
 
 # These descriptions tell Claude what each tool does and what input it needs
 TOOL_SCHEMAS = [
@@ -74,9 +71,19 @@ def _safe_path(filename: str) -> Path:
 
 
 def web_search(query: str) -> str:
-    result = tavily.search(query=query, max_results=5)
-    # Only the essential parts are sent, so the context stays small and costs less
-    return "\n\n".join(f"{r.get('title', '')}\n{r.get('content', '')}" for r in result.get("results", []))
+    if tavily is not None:
+        result = tavily.search(
+            query=query,
+            max_results=5,
+            search_depth="advanced",
+            include_favicon=True,
+            include_usage=True,
+        )
+        # Only the essential parts are sent, so the context stays small and costs less
+        return "\n\n".join(f"{r.get('title', '')}\n{r.get('content', '')}" for r in result.get("results", []))
+    from ddgs import DDGS
+    results = DDGS().text(query, max_results=5)
+    return "\n\n".join(f"{r.get('title', '')}\n{r.get('body', '')}" for r in results)
 
 
 def read_file(filename: str) -> str:
