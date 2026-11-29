@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from dotenv import load_dotenv
 from tavily import TavilyClient
 from confirm import ask_permission
 
@@ -9,7 +10,13 @@ from confirm import ask_permission
 WORKSPACE = Path(__file__).parent / "workspace"
 WORKSPACE.mkdir(exist_ok=True)
 
-tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+load_dotenv()
+
+api_key = os.getenv("TAVILY_API_KEY")
+if not api_key:
+    raise RuntimeError("TAVILY_API_KEY is not set")
+
+tavily = TavilyClient(api_key=api_key)
 
 # These descriptions tell Claude what each tool does and what input it needs
 TOOL_SCHEMAS = [
@@ -69,7 +76,7 @@ def _safe_path(filename: str) -> Path:
 def web_search(query: str) -> str:
     result = tavily.search(query=query, max_results=5)
     # Only the essential parts are sent, so the context stays small and costs less
-    return "\n\n".join(f"{r['title']}\n{r['content']}" for r in result["results"])
+    return "\n\n".join(f"{r.get('title', '')}\n{r.get('content', '')}" for r in result.get("results", []))
 
 
 def read_file(filename: str) -> str:
