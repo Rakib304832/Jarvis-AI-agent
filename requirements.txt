@@ -1,9 +1,10 @@
-anthropic
+openai
 tavily-python
+ddgs
 python-dotenv
 faster-whisper
 sounddevice
 numpy
 soundfile
 gTTS
-pygame
+pygame-ce
