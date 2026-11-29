@@ -25,6 +25,12 @@ SAMPLE_RATE = 16000  # Whisper expects 16 kHz audio
 FRAME_SAMPLES = 512  # Silero VAD works in 512-sample frames at 16 kHz
 PRE_SPEECH_SECONDS = 0.25
 
+# Some Windows drivers reject 16 kHz on the MME host API (PaErrorCode -9999).
+# Remember the last working device/rate and try alternatives when it fails.
+_MIC_CONFIG = None
+_MIC_RETRY_AT = 0.0
+_MIC_RETRY_SECONDS = 5
+
 # Models load lazily so text-only startup and the first "Jarvis" check stay fast.
 _main_model = None
 _wake_model = None
@@ -60,6 +66,117 @@ def _get_vad(silence_ms):
             if _vad is None:
                 _vad = _Vad(silence_ms)
     return _vad
+
+
+def _resolve_audio_device(value, host_filter=None):
+    """Resolve JARVIS_AUDIO_DEVICE as an index, device name, or host API name."""
+    text = str(value or "").strip()
+    devices = sd.query_devices()
+    if text.isdigit():
+        index = int(text)
+        return index if 0 <= index < len(devices) else None
+    needle = text.lower()
+    for index, info in enumerate(devices):
+        if info.get("max_input_channels", 0) < 1:
+            continue
+        name = str(info.get("name", "")).lower()
+        host = str(sd.query_hostapis(info["hostapi"])["name"]).lower()
+        if needle in name or needle in host:
+            if not host_filter or host_filter in host:
+                return index
+    return None
+
+
+def _candidate_input_configs():
+    """Ordered (device_index, sample_rate) pairs to try when opening the mic."""
+    configs = []
+
+    def add(index, rate):
+        if index is None or rate is None:
+            return
+        try:
+            rate = int(rate)
+        except (TypeError, ValueError):
+            return
+        if rate <= 0 or (index, rate) in configs:
+            return
+        configs.append((index, rate))
+
+    devices = sd.query_devices()
+    try:
+        default = sd.query_devices(kind="input")
+    except Exception:
+        default = None
+
+    host_filter = (os.getenv("JARVIS_AUDIO_HOSTAPI") or "").strip().lower() or None
+    forced = os.getenv("JARVIS_AUDIO_DEVICE")
+    forced_rate = os.getenv("JARVIS_AUDIO_RATE")
+
+    if forced:
+        index = _resolve_audio_device(forced, host_filter)
+        add(index, forced_rate or SAMPLE_RATE)
+        if default and not forced_rate:
+            add(index, default.get("default_samplerate"))
+
+    if _MIC_CONFIG:
+        add(*_MIC_CONFIG)
+
+    if default:
+        index = default.get("index")
+        add(index, SAMPLE_RATE)
+        add(index, default.get("default_samplerate"))
+
+    for index, info in enumerate(devices):
+        if info.get("max_input_channels", 0) < 1:
+            continue
+        host = str(sd.query_hostapis(info["hostapi"])["name"]).lower()
+        if host_filter and host_filter not in host:
+            continue
+        add(index, SAMPLE_RATE)
+        add(index, info.get("default_samplerate"))
+    return configs
+
+
+def _open_input(callback):
+    """Open the first working microphone stream; return (stream, sample_rate)."""
+    global _MIC_CONFIG
+    failures = []
+    for index, rate in _candidate_input_configs():
+        try:
+            stream = sd.InputStream(
+                device=index,
+                samplerate=rate,
+                channels=1,
+                dtype="float32",
+                callback=callback,
+            )
+            info = sd.query_devices(index)
+            host = sd.query_hostapis(info["hostapi"])["name"]
+            if _MIC_CONFIG != (index, rate):
+                print(f"  Mic: {host} — {info['name']} @ {rate} Hz")
+            _MIC_CONFIG = (index, rate)
+            return stream, rate
+        except Exception as exc:
+            failures.append(f"{index}@{rate} Hz: {str(exc).splitlines()[0]}")
+    _MIC_CONFIG = None
+    raise RuntimeError(
+        "no working microphone input. Tried: "
+        + "; ".join(failures[:4])
+        + ". Set JARVIS_AUDIO_DEVICE / JARVIS_AUDIO_RATE / JARVIS_AUDIO_HOSTAPI in .env, "
+        "allow Python microphone access in Windows settings, and close apps using the mic exclusively."
+    )
+
+
+def _resample_to_16k(samples, source_rate):
+    """Keep VAD frame timing correct when the device runs above/below 16 kHz."""
+    if source_rate == SAMPLE_RATE or samples.size < 2:
+        return samples.astype("float32", copy=False)
+    count = max(1, int(round(samples.size * SAMPLE_RATE / source_rate)))
+    return np.interp(
+        np.linspace(0, samples.size - 1, count),
+        np.arange(samples.size),
+        samples,
+    ).astype("float32")
 
 
 def warm_up():
@@ -147,6 +264,11 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
     Listening starts when speech is detected and stops after `silence_ms` of quiet.
     If stop_event is set (for example by the hotkey), listening ends immediately.
     """
+    global _MIC_RETRY_AT
+    remaining = _MIC_RETRY_SECONDS - (time.monotonic() - _MIC_RETRY_AT)
+    if remaining > 0:
+        time.sleep(remaining)  # avoid spamming the same failure every loop
+        return ""
     timeout = float(os.getenv("JARVIS_LISTEN_TIMEOUT", "12")) if timeout_sec is None else timeout_sec
     silence = float(os.getenv("JARVIS_SILENCE_MS", "1000")) if silence_ms is None else silence_ms
     max_seconds = max(float(os.getenv("JARVIS_MAX_UTTERANCE", "30")), timeout)
@@ -165,14 +287,13 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
     began = time.monotonic()
 
     try:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=callback
-        ):
+        stream, stream_rate = _open_input(callback)
+        with stream:
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return ""
                 while not audio_queue.empty():
-                    chunk = audio_queue.get_nowait()
+                    chunk = _resample_to_16k(audio_queue.get_nowait(), stream_rate)
                     pre_speech.append(chunk)
                     if len(pre_speech) > int(PRE_SPEECH_SECONDS * SAMPLE_RATE / 512) + 2:
                         pre_speech.pop(0)
@@ -197,6 +318,7 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
                     break
                 time.sleep(0.02)
     except Exception as exc:
+        _MIC_RETRY_AT = time.monotonic()
         print(f"  Microphone error: {exc}")
         return ""
 

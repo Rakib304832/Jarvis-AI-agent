@@ -77,7 +77,7 @@ flowchart TD
 **Design patterns**
 
 - **Lazy import**: `from voice import record, speech_to_text` and `from voice import speak` are inside the loop, not at module level, so text-only sessions avoid loading the heavy model in `voice.py`.
-- **Mode switch / state loop**: `--text`, `--wake`, `--hotkey` (or `JARVIS_MODE`) choose the start mode; typing `voice`/`hotkey` switches modes at runtime, and `exit` quits. Voice mode cycles `IDLE → LISTENING → THINKING → SPEAKING → IDLE`.
+- **Mode switch / state loop**: `--text`, `--wake`, `--hotkey` (or `JARVIS_MODE`) choose the start mode; `--list-audio` prints microphone options and exits. Typing `voice`/`hotkey` switches modes at runtime, and `exit` quits. Voice mode cycles `IDLE → LISTENING → THINKING → SPEAKING → IDLE`.
 
 **Important sections**
 
@@ -190,7 +190,9 @@ flowchart TD
 
 **Main functions**
 
-- `listen_utterance(stop_event=None)` — streams microphone chunks from `sounddevice.InputStream` into a queue, runs cached VAD on 512-sample frames, starts recording on speech and stops after `JARVIS_SILENCE_MS` (default 1000 ms) of quiet, then writes a 16 kHz WAV to the temp folder. `stop_event` allows hotkey/barge-in interruption.
+- `listen_utterance(stop_event=None)` — opens the first working microphone input (trying the configured device, the default device at 16 kHz and at its native rate, then other input devices/host APIs), resamples chunks to 16 kHz, runs cached VAD on 512-sample frames, starts recording on speech and stops after `JARVIS_SILENCE_MS` (default 1000 ms) of quiet, then writes a 16 kHz WAV to the temp folder. `stop_event` allows hotkey/barge-in interruption; a failed open pauses for 5 seconds instead of printing errors in a tight loop.
+- `_open_input(callback)` — tries `JARVIS_AUDIO_DEVICE` / `JARVIS_AUDIO_RATE` / `JARVIS_AUDIO_HOSTAPI` first, then the last working config, the default device at 16 kHz and its native rate, and finally every other input device. It prints the chosen device and gives actionable guidance if all attempts fail.
+- `_resample_to_16k(samples, rate)` — converts native-rate chunks to 16 kHz so VAD and Whisper keep their expected frame timing.
 - `transcribe(wav_path, short=False)` — reads the WAV with `soundfile` and passes a float32 array to Whisper. Uses the lazy `tiny` model for wake-word spotting or the lazy main model (`JARVIS_STT_MODEL`, default `base`) for full commands. `beam_size=1` keeps it fast.
 - `contains_wake_word(text)` — matches `jarvis` / `jar` / `জার্ভি` / `জার্ভিস` / `জার্ভিজ` and returns the text spoken after the wake word.
 - `warm_up()` — preloads the wake model and VAD in a background thread; the main STT model loads lazily on the first full command so a background download cannot block that command.
@@ -224,7 +226,7 @@ Declares `openai`, `tavily-python`, `ddgs`, `python-dotenv`, `faster-whisper`, `
 
 ### .env.example
 
-Template containing the keys plus `JARVIS_MODE`, `JARVIS_WAKE_WORD`, `JARVIS_HOTKEY`, `JARVIS_LISTEN_TIMEOUT`, `JARVIS_SILENCE_MS`, `JARVIS_MAX_UTTERANCE`, `JARVIS_STT_MODEL`, `JARVIS_MEMORY_ENABLED`, `JARVIS_MEMORY_EVERY`, `JARVIS_HISTORY_TURNS`, and `JARVIS_APPROVAL_TIMEOUT`. Copy it to `.env`, add a free Groq key, optionally add a Tavily key, and keep `.env` out of git.
+Template containing the keys plus `JARVIS_MODE`, `JARVIS_WAKE_WORD`, `JARVIS_HOTKEY`, `JARVIS_LISTEN_TIMEOUT`, `JARVIS_SILENCE_MS`, `JARVIS_MAX_UTTERANCE`, `JARVIS_STT_MODEL`, optional `JARVIS_AUDIO_DEVICE` / `JARVIS_AUDIO_RATE` / `JARVIS_AUDIO_HOSTAPI`, `JARVIS_MEMORY_ENABLED`, `JARVIS_MEMORY_EVERY`, `JARVIS_HISTORY_TURNS`, and `JARVIS_APPROVAL_TIMEOUT`. Copy it to `.env`, add a free Groq key, optionally add a Tavily key, and keep `.env` out of git.
 
 ### .gitignore
 
@@ -329,6 +331,7 @@ JARVIS_MEMORY_ENABLED=1
 python main.py            # text mode (or JARVIS_MODE from .env)
 python main.py --wake     # hands-free wake word
 python main.py --hotkey   # global hotkey push-to-talk
+python main.py --list-audio  # show microphone indexes, host APIs, and rates
 ```
 
 Say `Jarvis, what's the news?`, or press `Ctrl+Shift+J` and speak. Say `text mode` to return to typing, `forget memory` to clear the saved profile, and `exit` to quit.
@@ -356,6 +359,7 @@ Groq's published free limits (November 2026) for `qwen/qwen3.8-27b`, `openai/gpt
 - `run_code` executes with the privileges of the user running Jarvis. `_safe_path()` and `confirm.py` reduce risk but do not isolate the process from the operating system, environment variables, disk, or network; `timeout=30` limits wall-clock time only.
 - `run_code` leaves the generated script in `workspace/` after execution; nothing deletes it.
 - `pygame.mixer.init()` is deferred to `speak()`, so text-only mode no longer needs an audio device, but speaking will still fail on a machine without one; `sounddevice`, `pynput`, and `pygame-ce` can also need extra setup or permissions on Windows.
+- Windows microphone failures such as `PaErrorCode -9999` / `MME error 1` are usually a busy device, blocked microphone permission, or a driver that rejects 16 kHz. `voice.py` automatically retries other host APIs, devices, and native rates (resampling to 16 kHz), and prints the chosen device. Run `python main.py --list-audio` to see indexes, then set `JARVIS_AUDIO_DEVICE`, `JARVIS_AUDIO_RATE`, or `JARVIS_AUDIO_HOSTAPI` in `.env` to force one. Close apps using the mic exclusively and allow Python microphone access in Windows privacy settings if all attempts fail.
 - Wake word spotting runs continuously while in wake mode and can misfire on similar-sounding words; the global hotkey is the reliable fallback. Background speech that does not contain the wake word is ignored.
 - Using speakers and a microphone together can cause echo; headphones are recommended. VAD sensitivity (`JARVIS_SILENCE_MS`, `JARVIS_LISTEN_TIMEOUT`) may need tuning for your room.
 - Recorded WAV files and cached MP3s live in the temp folder and are not deleted immediately; the MP3 cache is capped at 30 files.

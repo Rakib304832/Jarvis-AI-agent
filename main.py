@@ -118,7 +118,19 @@ def main(argv=None):
     parser.add_argument("--text", action="store_true", help="start in typed-text mode")
     parser.add_argument("--wake", action="store_true", help="start hands-free with the wake word")
     parser.add_argument("--hotkey", action="store_true", help="start with global hotkey listening")
+    parser.add_argument("--list-audio", action="store_true", help="list microphone devices and exit")
     args = parser.parse_args(argv)
+
+    if args.list_audio:
+        import sounddevice as sd
+
+        print("Microphone inputs:")
+        for index, info in enumerate(sd.query_devices()):
+            if info["max_input_channels"] < 1:
+                continue
+            host = sd.query_hostapis(info["hostapi"])["name"]
+            print(f"  {index}: {host} — {info['name']} (default {info['default_samplerate']:.0f} Hz)")
+        return
 
     if args.text:
         mode = "text"
