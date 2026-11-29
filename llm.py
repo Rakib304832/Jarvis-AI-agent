@@ -80,6 +80,16 @@ def _history_to_openai(history):
     return messages
 
 
+def _clean_openai_messages(messages):
+    cleaned = []
+    for message in messages:
+        item = {key: value for key, value in message.items() if value is not None}
+        if item.get("role") == "assistant" and "tool_calls" not in item:
+            item["content"] = item.get("content") or ""
+        cleaned.append(item)
+    return cleaned
+
+
 def _response_to_blocks(message):
     blocks = []
     if message.content:
@@ -104,7 +114,9 @@ class _Messages:
         response = groq.chat.completions.create(
             model=model,
             max_tokens=max_tokens,
-            messages=[{"role": "system", "content": system}] + _history_to_openai(messages),
+            messages=_clean_openai_messages(
+                [{"role": "system", "content": system}] + _history_to_openai(messages)
+            ),
             tools=_tool_schemas_to_openai(tools),
         )
         return _response_to_blocks(response.choices[0].message)
