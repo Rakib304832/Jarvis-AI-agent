@@ -60,20 +60,22 @@ flowchart TD
 
 **Important sections**
 
-- `load_dotenv()` runs at module level, after `from agent import ask`; `llm.py` also loads the environment during that import chain.
-- In voice mode the input sequence is `speech_to_text(record())`; in text mode it is `input("You: ").strip()`.
+- `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` runs at module level so the emoji in `agent.py`, `confirm.py`, and `voice.py` do not crash on a Windows `cp1252` console.
+- `load_dotenv()` runs at module level, after `from agent import ask`; `llm.py` and `tools.py` also load the environment during that import chain.
+- In voice mode, `record()` returns a WAV path or an empty string; `speech_to_text(wav_path)` is called only when the path is non-empty. In text mode input is `input("You: ").strip()`.
 - `ask(user_text)` is called for every non-empty, non-command input, and the returned string is printed as `Jarvis: {answer}`.
 
 ### agent.py
 
 **Main functions and state**
 
-- `ask(user_text: str) -> str` — performs one complete user turn, including any number of tool calls, and returns the final text.
+- `ask(user_text: str) -> str` — performs one complete user turn, including up to `MAX_TOOL_TURNS` rounds of tool calls, and returns the final text.
 - `history: list` — module-level list shared by all calls to `ask()` in the current process.
+- `MAX_TOOL_TURNS = 8` — stops a response that keeps requesting tools forever.
 
 **Design patterns**
 
-- **Agent loop**: `while True` calls `client.messages.create(...)` again and again until Claude stops requesting tools.
+- **Capped agent loop**: `for _ in range(MAX_TOOL_TURNS)` calls `client.messages.create(...)` until Claude stops requesting tools, then returns a short message if the cap is reached.
 - **Tool result chaining**: every `tool_use` block is answered with a `tool_result` carrying the same `tool_use_id`, appended to `history` as a user message.
 - **In-memory conversation state**: `history` gives context to later turns, but is not saved to disk.
 
@@ -83,6 +85,7 @@ flowchart TD
 - `response.content` is appended as an assistant message before checking `response.stop_reason`; otherwise Claude would lose its own tool requests from the context.
 - If `response.stop_reason != "tool_use"`, the text blocks are joined with `"".join(b.text for b in response.content if b.type == "text")` and returned.
 - Several `tool_use` blocks in one response are all run through `dispatch(block.name, block.input)`, and their results are appended together in one user message.
+- `client.messages.create(...)` is wrapped in `try`/`except`, so an API exception is returned as `"Error: ..."` instead of crashing the terminal loop.
 
 ### llm.py
 
@@ -99,14 +102,15 @@ flowchart TD
 
 **Important sections**
 
-- `load_dotenv()` runs at import, before `client` is created. `agent.py` imports `llm.py` before `tools.py`, so `TAVILY_API_KEY` is loaded before `tools.py` creates `TavilyClient`.
+- `load_dotenv()` runs at import, before `client` is created; a missing `ANTHROPIC_API_KEY` raises `RuntimeError` with a clear message.
+- `MODEL` defaults to `claude-haiku-5-5`, which is a current Anthropic API ID; set `JARVIS_MODEL` in `.env` to override it.
 
 ### tools.py
 
 **Main functions**
 
 - `_safe_path(filename: str) -> Path` — resolves a filename and rejects a path outside `WORKSPACE`.
-- `web_search(query: str) -> str` — calls `tavily.search(query=query, max_results=5)` and returns titles plus content.
+- `web_search(query: str) -> str` — calls `tavily.search(query=query, max_results=5)` and returns titles plus content using `.get()` for missing keys.
 - `read_file(filename: str) -> str` — reads a UTF-8 file inside `workspace/`.
 - `write_file(filename: str, content: str) -> str` — asks permission, then writes a UTF-8 file inside `workspace/`.
 - `run_code(filename: str, code: str) -> str` — asks permission, writes a Python script inside `workspace/`, runs it with `sys.executable`, and returns the exit code plus output.
@@ -128,11 +132,11 @@ flowchart TD
 
 **Important sections**
 
-- `WORKSPACE.mkdir(exist_ok=True)` and `TavilyClient(...)` run at import time.
+- `WORKSPACE.mkdir(exist_ok=True)`, `load_dotenv()`, and `TavilyClient(...)` run at import time; a missing `TAVILY_API_KEY` raises `RuntimeError` with a clear message instead of failing later inside a search.
 - `_safe_path()` checks `WORKSPACE.resolve() not in path.parents and path != WORKSPACE.resolve()`, which allows files inside the workspace (and the workspace directory itself) only.
 - `write_file` calls `ask_permission(f"Write to '{filename}'?")` before `path.write_text(content, encoding="utf-8")`.
 - `run_code` calls `ask_permission(f"Write and run '{filename}'?")`, writes the script, then uses `subprocess.run([sys.executable, str(path)], cwd=WORKSPACE, capture_output=True, text=True, timeout=30)`; no shell is used.
-- `web_search` sends only `title` and `content` from each result to the model to keep the context small.
+- `web_search` sends only `title` and `content` from each result to the model to keep the context small, and treats a response without `results` as an empty search.
 
 ### confirm.py
 
@@ -152,9 +156,9 @@ flowchart TD
 
 **Main functions**
 
-- `record() -> str` — waits for Enter, collects microphone chunks in a nested `callback`, writes a 16 kHz WAV file in the temp folder, and returns its path.
+- `record() -> str` — waits for Enter, collects microphone chunks in a nested `callback`, writes a 16 kHz WAV file with a unique name in the temp folder, and returns its path or `""` if nothing was recorded.
 - `speech_to_text(wav_path: str) -> str` — transcribes with `language=None` so Whisper detects Bengali or English, then joins the segments.
-- `speak(text: str) -> None` — chooses `bn` or `en` for gTTS based on Bengali characters, saves an MP3, plays it with `pygame`, and waits until playback finishes.
+- `speak(text: str) -> None` — chooses `bn` or `en` for gTTS based on Bengali characters, saves a uniquely named MP3, plays it with `pygame`, waits until playback finishes, then unloads and deletes it.
 
 **Main data**
 
@@ -169,9 +173,10 @@ flowchart TD
 
 **Important sections**
 
-- `record()` uses two `input()` prompts (start and stop) and `sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=callback)`.
-- `pygame.mixer.init()` runs at import time.
-- `speak()` saves to `jarvis_reply.mp3` in `tempfile.gettempdir()` and polls `pygame.mixer.music.get_busy()` with `pygame.time.wait(100)` so replies do not overlap.
+- `record()` uses two `input()` prompts (start and stop) and `sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=callback)`; an empty recording returns `""` instead of calling `np.concatenate([])`.
+- `tempfile.mkstemp()` creates unique WAV and MP3 paths, avoiding collisions between runs.
+- `pygame.mixer.init()` is called inside `speak()` in a `try`/`finally` block, so a missing audio device does not break the import of `voice.py`.
+- `speak()` polls `pygame.mixer.music.get_busy()` with `pygame.time.wait(100)` so replies do not overlap, then calls `pygame.mixer.music.unload()` and removes the MP3.
 
 ### requirements.txt
 
@@ -227,7 +232,7 @@ This file: documentation of the flow, the code, setup, security, and limitations
 
 Voice mode is an optional layer around the unchanged text agent. Typing `voice` in `main.py` toggles `voice_on`; from then on, `record()` waits for Enter, opens an `InputStream`, waits for a second Enter to stop, and saves a WAV file in the temp folder. `speech_to_text()` transcribes it and the resulting string goes to `ask(user_text)` exactly as if it had been typed. The answer is printed as usual and then passed to `speak()`, which creates an MP3 with gTTS and plays it through pygame.
 
-`main.py` uses lazy imports for `voice.py` because that module creates `_whisper` and calls `pygame.mixer.init()` at import time. Loading the Whisper `"small"` model takes several seconds, so text-only users would otherwise pay that cost at startup. `agent.py`, `llm.py`, `tools.py`, and `confirm.py` have no voice dependency and need no changes.
+`main.py` uses lazy imports for `voice.py` because that module creates `_whisper` at import time. Loading the Whisper `"small"` model takes several seconds, so text-only users would otherwise pay that cost at startup; `pygame.mixer.init()` is now called only inside `speak()`. `agent.py`, `llm.py`, `tools.py`, and `confirm.py` have no voice dependency and need no changes.
 
 ## 7. Security design
 
@@ -235,7 +240,7 @@ Voice mode is an optional layer around the unchanged text agent. Typing `voice` 
 - **Human permission**: `write_file` and `run_code` call `confirm.ask_permission()` before touching the filesystem or starting a process. A refusal returns a plain string and changes nothing.
 - **Execution limits**: `run_code` uses `subprocess.run` with an argument list (no `shell=True`), sets `cwd=WORKSPACE`, captures output, and applies `timeout=30`. This is not a full operating-system sandbox.
 - **Errors returned to the model**: `dispatch()` catches exceptions and returns `"Error: ..."` as a tool result. Claude can see what went wrong and try a different filename or tool instead of the assistant crashing.
-- **Secrets out of source**: API keys are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code or in `.env.example`.
+- **Secrets out of source**: API keys are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code or in `.env.example`; both `llm.py` and `tools.py` fail fast with `RuntimeError` if a required key is missing.
 
 ## 8. Setup
 
@@ -261,28 +266,29 @@ TAVILY_API_KEY=your_real_tavily_key
 JARVIS_MODEL=claude-haiku-5-5
 ```
 
-`ANTHROPIC_API_KEY` is used by `anthropic.Anthropic()` in `llm.py`, and `TAVILY_API_KEY` is used by `TavilyClient` in `tools.py`. If `JARVIS_MODEL` is unset, `llm.py` falls back to `claude-haiku-5-5`. The first voice run downloads the Whisper `"small"` model automatically.
+`ANTHROPIC_API_KEY` is used by `anthropic.Anthropic()` in `llm.py`, and `TAVILY_API_KEY` is used by `TavilyClient` in `tools.py`; either one missing raises `RuntimeError` with a clear message at import. If `JARVIS_MODEL` is unset, `llm.py` falls back to `claude-haiku-5-5`. The first voice run downloads the Whisper `"small"` model automatically.
 
 ## 9. Known limitations
 
 - `confirm.py` uses `input()`, so the permission prompt still needs the keyboard even in voice mode; this is intentional but easy to forget.
 - `gTTS` requires internet access, and there is no offline text-to-speech fallback. Whisper `"small"` can be slow on CPU; `"base"` is suggested in the source comment as an alternative.
 - `history` is a module-level list in `agent.py`, so conversation history lasts only for the current session and is lost when the process exits; there is no persistent memory.
-- The string `claude-haiku-5-5` used as the default `MODEL` should be checked against a currently valid Anthropic model ID before the first run; the code does not validate it.
+- The default `MODEL` value `claude-haiku-5-5` is a current Anthropic API ID, but the code does not validate a custom `JARVIS_MODEL` value before sending the first request.
 - `requirements.txt` pins no versions and declares no Python version, so compatibility with a specific interpreter (for example Python 3.12.10) is not enforced anywhere in the project.
-- Environment loading depends on import order: `agent.py` imports `llm.py` before `tools.py`, so `load_dotenv()` in `llm.py` runs before `TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))` is built. The `load_dotenv()` in `main.py` runs after its imports. Reordering these imports could leave `TAVILY_API_KEY` unset.
+- Both `llm.py` and `tools.py` now call `load_dotenv()` themselves, so `.env` is loaded regardless of import order; only the keys named in `.env.example` are supported.
 - `TOOL_SCHEMAS` and `TOOL_FUNCTIONS` are maintained separately. Forgetting either one produces a tool the model cannot call, or an `"Error: ..."` result from `dispatch()` for an unknown name.
-- The agent loop has no maximum iteration count or API error handling in `ask()`; repeated `tool_use` responses could keep it running, and API exceptions propagate to `main.py`.
+- The agent loop is capped at `MAX_TOOL_TURNS = 8`. A request that legitimately needs more rounds returns "Jarvis stopped after too many tool calls. Please try a smaller request." and the partial tool results stay in `history`.
 - `max_tokens=1024` caps each Claude response, and any `stop_reason` other than `"tool_use"` (for example a token limit) is treated as a final answer, possibly truncated.
 - `dispatch()` catches all `Exception`s broadly, so tracebacks are hidden and the model receives only `"Error: ..."`; this can hide bugs and cause retries.
-- `web_search` assumes each Tavily result has `title` and `content` keys and that the response has `results`; a different response shape raises an error that `dispatch()` converts to a string.
-- `TavilyClient` is created at import time from `TAVILY_API_KEY`; a missing key may cause a failure before the assistant is ready.
+- `web_search` now tolerates missing `results`, `title`, or `content`, but an empty or unexpectedly shaped response yields an empty string rather than a useful error.
+- Both API keys are checked at import time. A missing `ANTHROPIC_API_KEY` or `TAVILY_API_KEY` raises `RuntimeError` before the assistant starts, which is clear but means text-only use also needs the Tavily key.
 - `run_code` executes with the privileges of the user running Jarvis. `_safe_path()` and `confirm.py` reduce risk but do not isolate the process from the operating system, environment variables, disk, or network; `timeout=30` limits wall-clock time only.
 - `run_code` leaves the generated script in `workspace/` after execution; nothing deletes it.
-- `voice.py` calls `pygame.mixer.init()` at import, so a machine without a working audio device may fail when voice mode is first enabled; `sounddevice` and `pygame` can also need extra setup on Windows.
+- `pygame.mixer.init()` is deferred to `speak()`, so text-only mode no longer needs an audio device, but speaking will still fail on a machine without one; `sounddevice` and `pygame` can also need extra setup on Windows.
 - Recording has no wake word: both start and stop are triggered by pressing Enter. Using speakers and a microphone together can cause echo; headphones are recommended.
-- `record()` and `speak()` use fixed filenames (`jarvis_input.wav`, `jarvis_reply.mp3`) in `tempfile.gettempdir()` and do not clean them up; concurrent runs could overwrite each other's audio.
+- `record()` and `speak()` now use `tempfile.mkstemp()` for unique names. The MP3 is removed after playback, but the recorded WAV is left in the temp folder and is not deleted.
 - Replies are spoken only when `voice_on` is true; in text mode the answer is printed but not spoken.
+- Verification used `py_compile` and stubbed `anthropic` and `tavily` clients; no live API call was made because real `ANTHROPIC_API_KEY` and `TAVILY_API_KEY` values are not present in this checkout.
 - This checkout has a nested layout: the source files are inside the `jarvis/` git repository, while the parent folder tracks `jarvis` as a gitlink without a `.gitmodules` entry. Commits and the push described here apply to the inner repository; the parent gitlink is not updated by them.
 
 ## 10. Next steps
