@@ -12,7 +12,6 @@ SAMPLE_RATE = 16000  # Whisper expects 16kHz; other rates give worse results
 # The model loads once; reloading it for every sentence would waste several seconds each time
 # The "small" model runs on CPU and is reasonably good for Bengali; if it's slow, use "base"
 _whisper = WhisperModel("small", device="cpu", compute_type="int8")
-pygame.mixer.init()
 
 
 def record() -> str:
@@ -27,8 +26,11 @@ def record() -> str:
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=callback):
         input("   Speak, then press Enter to stop...")
 
+    if not frames:
+        return ""
     audio = np.concatenate(frames)
-    path = os.path.join(tempfile.gettempdir(), "jarvis_input.wav")
+    fd, path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
     sf.write(path, audio, SAMPLE_RATE)
     return path
 
@@ -42,11 +44,21 @@ def speech_to_text(wav_path: str) -> str:
 def speak(text: str) -> None:
     # Pick the pronunciation by language: Bengali if Bengali characters appear, otherwise English
     lang = "bn" if any("\u0980" <= ch <= "\u09ff" for ch in text) else "en"
-    mp3 = os.path.join(tempfile.gettempdir(), "jarvis_reply.mp3")
+    fd, mp3 = tempfile.mkstemp(suffix=".mp3")
+    os.close(fd)
     gTTS(text, lang=lang).save(mp3)
 
-    pygame.mixer.music.load(mp3)
-    pygame.mixer.music.play()
-    # Wait until playback finishes, otherwise the next question starts and the audio overlaps
-    while pygame.mixer.music.get_busy():
-        pygame.time.wait(100)
+    try:
+        pygame.mixer.init()
+        pygame.mixer.music.load(mp3)
+        pygame.mixer.music.play()
+        # Wait until playback finishes, otherwise the next question starts and the audio overlaps
+        while pygame.mixer.music.get_busy():
+            pygame.time.wait(100)
+    finally:
+        if pygame.mixer.get_init():
+            pygame.mixer.music.unload()
+        try:
+            os.remove(mp3)
+        except OSError:
+            pass
