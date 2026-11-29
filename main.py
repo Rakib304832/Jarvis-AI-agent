@@ -53,7 +53,7 @@ def run_text():
 
 def run_voice(mode):
     # Heavy audio/Whisper imports happen only when voice mode is requested.
-    from voice import listen_utterance, speak, transcribe
+    from voice import listen_utterance, speak, transcribe, warm_up
     from wake import HotkeyListener, wait_for_activation
 
     confirm.set_announcer(speak)
@@ -62,7 +62,8 @@ def run_voice(mode):
     hotkey.start()
     print("Voice mode. Press the hotkey or say 'Jarvis' followed by your request.")
     print("Speak naturally; listening stops when you pause. Say 'text mode' or 'exit' anytime.\n")
-    _speak_cue("Voice mode on")
+    # Load VAD and Whisper models in the background so the first command is not delayed.
+    threading.Thread(target=warm_up, daemon=True).start()
 
     try:
         while True:

@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import types
 
@@ -30,7 +31,10 @@ def _finish(user_text, answer):
     _TURNS.append((user_text, answer))
     del _TURNS[:-MAX_HISTORY_TURNS]
     history[:] = _rebuild_history()
-    memory.maybe_update(user_text, answer)
+    if memory.enabled():
+        threading.Thread(
+            target=memory.maybe_update, args=(user_text, answer), daemon=True
+        ).start()
     return answer
 
 
@@ -53,10 +57,12 @@ def ask(user_text: str) -> str:
                 messages=history,
             )
         except Exception as exc:
-            if "429" in str(exc) and retries < 3:
+            if "429" in str(exc) and retries < 1:
                 retries += 1
-                time.sleep(min(2 ** retries, 10))
+                time.sleep(1)
                 continue
+            if "429" in str(exc):
+                return _finish(user_text, "I'm rate limited right now. Please try again in a moment.")
             return _finish(user_text, f"Error: {exc}")
 
         # Keep the assistant's own tool requests in the active history.

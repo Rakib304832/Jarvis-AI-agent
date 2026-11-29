@@ -174,23 +174,26 @@ flowchart TD
 
 **Main functions**
 
-- `listen_utterance(stop_event=None)` — streams microphone chunks from `sounddevice.InputStream` into a queue, runs VAD on 512-sample frames, starts recording on speech and stops after `JARVIS_SILENCE_MS` of quiet, then writes a 16 kHz WAV to the temp folder. `stop_event` allows hotkey/barge-in interruption.
-- `transcribe(wav_path, short=False)` — uses the main Whisper `small` model, or a lazily loaded `tiny` model for wake-word spotting; `language=None` detects Bengali or English.
-- `contains_wake_word(text)` — matches `jarvis` / `জার্ভিস` / `জার্ভিজ` and returns the text spoken after the wake word.
-- `spoken_text(text)` — strips markdown, code fences, and links before speech.
+- `listen_utterance(stop_event=None)` — streams microphone chunks from `sounddevice.InputStream` into a queue, runs cached VAD on 512-sample frames, starts recording on speech and stops after `JARVIS_SILENCE_MS` (default 1000 ms) of quiet, then writes a 16 kHz WAV to the temp folder. `stop_event` allows hotkey/barge-in interruption.
+- `transcribe(wav_path, short=False)` — reads the WAV with `soundfile` and passes a float32 array to Whisper. Uses the lazy `tiny` model for wake-word spotting or the lazy main model (`JARVIS_STT_MODEL`, default `base`) for full commands. `beam_size=1` keeps it fast.
+- `contains_wake_word(text)` — matches `jarvis` / `jar` / `জার্ভি` / `জার্ভিস` / `জার্ভিজ` and returns the text spoken after the wake word.
+- `warm_up()` — preloads the wake model and VAD in a background thread; the main STT model loads lazily on the first full command so a background download cannot block that command.
+- `spoken_text(text)` — strips markdown, code fences, links, and audio disclaimers before speech.
 - `speak(text, stop_event=None)` — picks `bn` or `en` for gTTS, caches the MP3 by content hash, plays it with `pygame`, and can stop playback when the hotkey is pressed.
 - `record()` / `speech_to_text()` — thin backwards-compatible aliases.
 
 **Main data**
 
 - `SAMPLE_RATE = 16000`, `FRAME_SAMPLES = 512`.
-- `_whisper` — one `WhisperModel("small", device="cpu", compute_type="int8")` loaded at import.
-- `_wake_model` — lazy `tiny` model, falls back to `small` if the download fails.
+- `_main_model` — lazy `WhisperModel`, model name from `JARVIS_STT_MODEL` (default `base`), falls back to `tiny` if unavailable.
+- `_wake_model` — lazy `tiny` model for wake word spotting.
+- `_vad` — one cached Silero/volume detector, created once instead of per utterance.
 
 **Design patterns**
 
+- **Lazy loading + warm-up**: no Whisper model is loaded at import. `main.py` starts `warm_up()` in a daemon thread when voice mode begins.
 - **VAD with fallback**: `_Vad` uses `silero-vad` when importable and a self-calibrating volume threshold otherwise, so an offline install still works.
-- **One-time model load + lazy wake model**: heavy models are created once, and only when needed.
+- **Array-based decoding**: avoids the `av.open(metadata_errors=...)` incompatibility with `av 19.x`.
 - **Audio caching**: MP3s are stored in `%TEMP%\jarvis_tts` with a 30-file cap; WAV recordings are temporary.
 
 **Important sections**
@@ -205,7 +208,7 @@ Declares `openai`, `tavily-python`, `ddgs`, `python-dotenv`, `faster-whisper`, `
 
 ### .env.example
 
-Template containing the keys plus `JARVIS_MODE`, `JARVIS_WAKE_WORD`, `JARVIS_HOTKEY`, `JARVIS_LISTEN_TIMEOUT`, `JARVIS_SILENCE_MS`, `JARVIS_MAX_UTTERANCE`, `JARVIS_MEMORY_ENABLED`, `JARVIS_MEMORY_EVERY`, `JARVIS_HISTORY_TURNS`, and `JARVIS_APPROVAL_TIMEOUT`. Copy it to `.env`, add a free Groq key, optionally add a Tavily key, and keep `.env` out of git.
+Template containing the keys plus `JARVIS_MODE`, `JARVIS_WAKE_WORD`, `JARVIS_HOTKEY`, `JARVIS_LISTEN_TIMEOUT`, `JARVIS_SILENCE_MS`, `JARVIS_MAX_UTTERANCE`, `JARVIS_STT_MODEL`, `JARVIS_MEMORY_ENABLED`, `JARVIS_MEMORY_EVERY`, `JARVIS_HISTORY_TURNS`, and `JARVIS_APPROVAL_TIMEOUT`. Copy it to `.env`, add a free Groq key, optionally add a Tavily key, and keep `.env` out of git.
 
 ### .gitignore
 
@@ -229,7 +232,7 @@ This file: documentation of the flow, the code, setup, security, and limitations
 4. `_response_to_blocks()` converts those into `tool_use` blocks with `stop_reason == "tool_use"`. `agent.py` appends the assistant blocks to `history` and calls `dispatch("web_search", block.input)`.
 5. `tools.dispatch` finds `web_search` in `TOOL_FUNCTIONS`. With `TAVILY_API_KEY`, `web_search` calls `tavily.search(query=query, max_results=5, search_depth="advanced", include_favicon=True, include_usage=True)`; without it, `web_search` calls `DDGS().text(query, max_results=5)`.
 6. `agent.py` wraps the result string in a `tool_result` with the matching `tool_use_id`, appends it to `history` as a user message, and loops. `llm.py` converts that history into a `role="tool"` message, and Groq returns final text.
-7. `main.py` prints `Jarvis: {answer}`. In voice mode it also calls `voice.speak(answer)`, and `memory.maybe_update()` may save durable facts for later sessions.
+7. `main.py` prints `Jarvis: {answer}`. In voice mode it also calls `voice.speak(answer)`, while `memory.maybe_update()` saves durable facts in a background thread so the reply is not delayed.
 
 ### Example B: "Write one line into workspace/notes.txt"
 
@@ -256,14 +259,14 @@ Voice mode is still an optional layer around the text agent. Start it with `pyth
 
 1. **Activation:** in wake mode, `wake.wait_for_activation()` records short utterances and transcribes them with a tiny Whisper model. If the text contains "Jarvis" / "জার্ভিস", whatever follows becomes the command. Pressing `Ctrl+Shift+J` (or `JARVIS_HOTKEY`) sets an event that interrupts recording and starts a command directly.
 2. **Listening:** `voice.listen_utterance()` starts recording when VAD hears speech and stops after a short pause; no key presses are needed. `stop_event` allows the hotkey to interrupt at any time.
-3. **Understanding:** the WAV is transcribed with the Whisper `small` model in Bengali or English, and the text goes to `ask()` exactly as if it had been typed.
+3. **Understanding:** the WAV is transcribed with the lazily loaded Whisper `base` model (configurable via `JARVIS_STT_MODEL`) in Bengali or English, and the text goes to `ask()` exactly as if it had been typed.
 4. **Answering:** the answer is printed and passed to `speak()`, which cleans markdown, chooses `bn` or `en`, caches the gTTS MP3, and plays it with pygame. Pressing the hotkey while speaking stops playback (barge-in).
 5. **Approvals:** `main.py` injects `speak` into `confirm.py`, so a permission question is spoken aloud — but approval still requires a typed `y`/`n` within `JARVIS_APPROVAL_TIMEOUT` seconds.
-6. **Mode cues:** entering voice mode speaks "Voice mode on"; saying `text mode` speaks "Text mode on" once and then stays silent.
+6. **Mode cues:** voice mode starts a background warm-up instead of speaking a blocking "Voice mode on" cue, so the mic is never gated by your own startup audio. Saying `text mode` speaks "Text mode on" once and then stays silent.
 
 The system prompt explicitly tells the model that the app handles text-to-speech, so it should never claim it cannot generate audio or ask you to enable TTS. `voice.spoken_text()` also drops such disclaimers as a safety net if they slip through.
 
-`main.py` imports `voice.py`/`wake.py` lazily because `voice.py` creates the Whisper `small` model at import time. Text-only sessions do not pay that startup cost. The agent, LLM adapter, and tools remain independent of audio.
+`main.py` imports `voice.py`/`wake.py` lazily, and `voice.py` now loads no Whisper model at import time. When voice mode starts, `warm_up()` preloads the wake model and VAD in a background thread while you are still speaking; the main STT model loads on the first full command. Text-only sessions pay no audio/AI-model startup cost. The agent, LLM adapter, and tools remain independent of audio.
 
 ## 7. Security design
 
@@ -299,7 +302,8 @@ JARVIS_MODEL=qwen/qwen3.8-27b
 JARVIS_MODE=text
 JARVIS_WAKE_WORD=jarvis
 JARVIS_HOTKEY=<ctrl>+<shift>+j
-JARVIS_SILENCE_MS=800
+JARVIS_SILENCE_MS=1000
+JARVIS_STT_MODEL=base
 JARVIS_MEMORY_ENABLED=1
 ```
 
@@ -313,7 +317,7 @@ python main.py --hotkey   # global hotkey push-to-talk
 
 Say `Jarvis, what's the news?`, or press `Ctrl+Shift+J` and speak. Say `text mode` to return to typing, `forget memory` to clear the saved profile, and `exit` to quit.
 
-`GROQ_API_KEY` is used by `openai.OpenAI(...)` in `llm.py` with `base_url="https://api.groq.com/openai/v1"`. `TAVILY_API_KEY` is optional: leave it blank to use `ddgs`, or paste a Tavily key to use the official SDK. If `JARVIS_MODEL` is unset, `llm.py` falls back to `qwen/qwen3.8-27b`. The first voice run downloads Whisper `"small"` (and `"tiny"` for wake spotting) automatically; gTTS needs internet for spoken replies. Windows microphone access must be enabled for Python, and headphones are recommended to avoid echo.
+`GROQ_API_KEY` is used by `openai.OpenAI(...)` in `llm.py` with `base_url="https://api.groq.com/openai/v1"`. `TAVILY_API_KEY` is optional: leave it blank to use `ddgs`, or paste a Tavily key to use the official SDK. If `JARVIS_MODEL` is unset, `llm.py` falls back to `qwen/qwen3.8-27b`. The first voice run downloads Whisper `"base"` (or `JARVIS_STT_MODEL`) and `"tiny"` for wake spotting automatically; models load lazily and are warmed up in the background; gTTS needs internet for spoken replies. Windows microphone access must be enabled for Python, and headphones are recommended to avoid echo.
 
 Groq's published free limits (November 2026) for `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`, and `openai/gpt-oss-120b` are 30 requests/minute, 1,000 requests/day, 8,000 tokens/minute, and 200,000 tokens/day per organization. Check your console for exact limits.
 
@@ -321,11 +325,11 @@ Groq's published free limits (November 2026) for `qwen/qwen3.8-27b`, `openai/gpt
 
 - A Groq API key and internet access are still required; this is a free tier, not an offline model. The `GROQ_API` alias is accepted in code, but `.env.example` documents `GROQ_API_KEY`.
 - `TAVILY_API_KEY` is optional. Without it, `web_search` uses `ddgs`, which is an unofficial scraper of DuckDuckGo results: it can be rate-limited, return empty results, or change behavior if DuckDuckGo changes its pages.
-- `gTTS` requires internet access, and there is no offline text-to-speech fallback. Whisper `"small"` can be slow on CPU; `"tiny"` is used for wake spotting; `"base"` is an alternative if needed.
+- `gTTS` requires internet access, and there is no offline text-to-speech fallback. The default transcription model is `"base"` (about 2× faster than `"small"` on CPU); set `JARVIS_STT_MODEL=small` for better Bengali accuracy or `tiny` for maximum speed. `"tiny"` is always used for wake spotting.
 - `confirm.py` still needs the keyboard even in voice mode; the question is now spoken aloud and times out after `JARVIS_APPROVAL_TIMEOUT` seconds, but approved actions require a typed `y`/`n` by design.
-- Full conversation history is bounded and compacted to text turns; `memory/profile.json` stores durable facts and a rolling summary across sessions. It is local and git-ignored, but it is not encrypted.
+- Full conversation history is bounded and compacted to text turns; `memory/profile.json` stores durable facts and a rolling summary across sessions. It is local and git-ignored, but it is not encrypted. Memory updates run in a background thread, so quitting immediately after a reply may skip the final save.
 - The default `MODEL` value `qwen/qwen3.8-27b` supports parallel tool calls. `openai/gpt-oss-20b` is faster but does not support parallel tool use. A custom `JARVIS_MODEL` value is not validated before the first request.
-- Groq rate limits are per model and shared by the whole organization; HTTP 429 is still possible during bursts. `agent.py` retries 429 responses up to 3 times with short backoff, then returns a plain `"Error: ..."` string.
+- Groq rate limits are per model and shared by the whole organization; HTTP 429 is still possible during bursts. `agent.py` retries once after 1 second, then quickly returns a spoken-friendly "I'm rate limited right now" message instead of sleeping for many seconds.
 - `requirements.txt` pins no versions and declares no Python version. `pygame-ce` is used instead of `pygame` because `pygame` 2.6.1 failed to build on Python 3.14 in this checkout.
 - `faster-whisper 1.2.1` expects `av.open(..., metadata_errors="ignore")`, which `av 19.x` removed. `voice.transcribe()` therefore reads the WAV with `soundfile` and passes a float32 NumPy array straight to Whisper, bypassing that decoder without downgrading `av`.
 - `TOOL_SCHEMAS` and `TOOL_FUNCTIONS` are maintained separately. Forgetting either one produces a tool the model cannot call, or an `"Error: ..."` result from `dispatch()` for an unknown name.

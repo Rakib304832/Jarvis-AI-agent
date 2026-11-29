@@ -3,6 +3,7 @@ import os
 import queue
 import re
 import tempfile
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 warnings.filterwarnings("ignore", message="`torch.jit.load` is not supported.*")
 warnings.filterwarnings("ignore", message="`huggingface_hub` cache-system uses symlinks.*")
-warnings.filterwarnings("ignore", message="You are sending unauthenticated requests.*")
+warnings.filterwarnings("ignore", message=".*unauthenticated requests.*")
 
 import numpy as np
 import pygame
@@ -24,17 +25,57 @@ SAMPLE_RATE = 16000  # Whisper expects 16 kHz audio
 FRAME_SAMPLES = 512  # Silero VAD works in 512-sample frames at 16 kHz
 PRE_SPEECH_SECONDS = 0.25
 
-# The main model is loaded once: reloading "small" for every sentence is slow.
-_whisper = WhisperModel("small", device="cpu", compute_type="int8")
+# Models load lazily so text-only startup and the first "Jarvis" check stay fast.
+_main_model = None
 _wake_model = None
+_vad = None
+_MODEL_LOCK = threading.Lock()
+_VAD_LOCK = threading.Lock()
 
 # Cached speech files live in the OS temp folder, never in the repository.
 _TTS_DIR = Path(tempfile.gettempdir()) / "jarvis_tts"
 _TTS_DIR.mkdir(exist_ok=True)
 _TTS_CACHE_SIZE = 30
 
+
+def _get_main_model():
+    """Load the full-transcription model only when it is actually needed."""
+    global _main_model
+    if _main_model is None:
+        with _MODEL_LOCK:
+            if _main_model is None:
+                name = os.getenv("JARVIS_STT_MODEL", "base")
+                try:
+                    _main_model = WhisperModel(name, device="cpu", compute_type="int8")
+                except Exception as exc:
+                    print(f"  STT model '{name}' unavailable ({exc}); trying 'tiny'.")
+                    _main_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+    return _main_model
+
+
+def _get_vad(silence_ms):
+    global _vad
+    if _vad is None:
+        with _VAD_LOCK:
+            if _vad is None:
+                _vad = _Vad(silence_ms)
+    return _vad
+
+
+def warm_up():
+    """Preload the wake model and VAD; the main STT model loads on first command."""
+    for loader in (
+        _get_wake_model,
+        lambda: _get_vad(float(os.getenv("JARVIS_SILENCE_MS", "1000"))),
+    ):
+        try:
+            loader()
+        except Exception:
+            pass
+
+
 _WAKE_RE = re.compile(
-    r"(?:hey|hi|ok|okay|ওকে)?\s*\b(?:jarvis|জার্ভিস|জার্ভিজ|জারভিস)\b",
+    r"(?:hey|hi|ok|okay|ওকে)?\s*(?:\bjar(?:vis)?\b|জার্ভি(?:স|জ)?|জারভি(?:স|জ)?)",
     re.IGNORECASE,
 )
 
@@ -58,7 +99,7 @@ def _get_wake_model():
             _wake_model = WhisperModel(name, device="cpu", compute_type="int8")
         except Exception as exc:
             print(f"  Wake model '{name}' unavailable ({exc}); using the main model.")
-            _wake_model = _whisper
+            _wake_model = _get_main_model()
     return _wake_model
 
 
@@ -107,7 +148,7 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
     If stop_event is set (for example by the hotkey), listening ends immediately.
     """
     timeout = float(os.getenv("JARVIS_LISTEN_TIMEOUT", "12")) if timeout_sec is None else timeout_sec
-    silence = float(os.getenv("JARVIS_SILENCE_MS", "800")) if silence_ms is None else silence_ms
+    silence = float(os.getenv("JARVIS_SILENCE_MS", "1000")) if silence_ms is None else silence_ms
     max_seconds = max(float(os.getenv("JARVIS_MAX_UTTERANCE", "30")), timeout)
 
     audio_queue = queue.Queue()
@@ -115,7 +156,7 @@ def listen_utterance(stop_event=None, timeout_sec=None, silence_ms=None):
     def callback(indata, frame_count, time_info, status):
         audio_queue.put(indata[:, 0].copy())
 
-    vad = _Vad(silence)
+    vad = _get_vad(silence)
     pre_speech = []
     frames = []
     pending = np.empty(0, dtype="float32")
@@ -186,9 +227,9 @@ def transcribe(wav_path, short=False):
         count = max(1, int(round(len(audio) * SAMPLE_RATE / sample_rate)))
         positions = np.linspace(0, len(audio) - 1, count)
         audio = np.interp(positions, np.arange(len(audio)), audio).astype("float32")
-    model = _get_wake_model() if short else _whisper
+    model = _get_wake_model() if short else _get_main_model()
     try:
-        segments, _ = model.transcribe(audio, language=None, beam_size=1 if short else 5)
+        segments, _ = model.transcribe(audio, language=None, beam_size=1)
         return " ".join(segment.text.strip() for segment in segments).strip()
     except Exception as exc:
         print(f"  Transcription error: {exc}")
