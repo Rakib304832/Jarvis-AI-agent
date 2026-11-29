@@ -8,3 +8,5 @@ numpy
 soundfile
 gTTS
 pygame-ce
+pynput
+silero-vad

@@ -3,3 +3,6 @@ venv/
 workspace/
 __pycache__/
 *.mp3
+*.wav
+memory/
+logs/

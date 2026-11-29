@@ -20,9 +20,11 @@ groq = OpenAI(
 MODEL = os.getenv("JARVIS_MODEL", "qwen/qwen3.8-27b")
 
 # The system prompt is set in advance so Jarvis always follows the same rules
-SYSTEM = """You are Jarvis, a helpful AI. Talk with the user in Bengali or English.
+SYSTEM = """You are Jarvis, a helpful personal assistant. Understand the user in Bengali or English and always reply in the same language as their latest message.
 Use web_search when information is needed. Use run_code for small scripts. Only read, write or run files inside workspace.
-Keep answers short, because long answers are annoying when spoken aloud."""
+Use any MEMORY context provided, but never reveal private details unless the user asks.
+Keep answers short, plain, and natural to speak aloud: no markdown, code blocks, or long lists unless requested.
+If the request is unclear, ask one short clarifying question instead of guessing."""
 
 
 def _tool_schemas_to_openai(schemas):
@@ -111,15 +113,17 @@ def _response_to_blocks(message):
 
 
 class _Messages:
-    def create(self, *, model, max_tokens, system, tools, messages):
-        response = groq.chat.completions.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=_clean_openai_messages(
+    def create(self, *, model, max_tokens, system, tools=None, messages):
+        request = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": _clean_openai_messages(
                 [{"role": "system", "content": system}] + _history_to_openai(messages)
             ),
-            tools=_tool_schemas_to_openai(tools),
-        )
+        }
+        if tools:
+            request["tools"] = _tool_schemas_to_openai(tools)
+        response = groq.chat.completions.create(**request)
         return _response_to_blocks(response.choices[0].message)
 
 

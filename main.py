@@ -1,5 +1,10 @@
+import argparse
+import os
 import sys
+import threading
 
+import confirm
+import memory
 from dotenv import load_dotenv
 from agent import ask
 
@@ -8,37 +13,111 @@ if hasattr(sys.stdout, "reconfigure"):
 
 load_dotenv()
 
+EXIT_WORDS = {"exit", "quit", "বাহির", "বের হও"}
+TEXT_WORDS = {"text", "text mode", "টেক্সট মোড"}
 
-def main():
-    voice_on = False
-    print("Jarvis v1 is running. Type 'voice' to toggle voice mode, 'exit' to quit.\n")
 
+def run_text():
+    confirm.set_announcer(None)
+    print("Jarvis v2 is running. Type 'voice' for wake word mode, 'hotkey' for push-to-talk, 'exit' to quit.\n")
     while True:
-        if voice_on:
-            # In voice mode, speech is listened to and converted to text
-            # voice.py loads a heavy model, so it is imported only when needed
-            from voice import record, speech_to_text
-            wav_path = record()
-            user_text = speech_to_text(wav_path) if wav_path else ""
-            print(f"You: {user_text}")
-        else:
-            user_text = input("You: ").strip()
-
+        user_text = input("You: ").strip()
         if not user_text:
             continue
-        if user_text.lower() == "exit":
-            break
-        if user_text.lower() == "voice":
-            voice_on = not voice_on
-            print(f"Voice mode: {'on' if voice_on else 'off'}")
+        lower = user_text.lower()
+        if lower in EXIT_WORDS:
+            return "exit"
+        if lower in {"voice", "wake"}:
+            print("Voice mode: on (say 'Jarvis' to begin)")
+            return "wake"
+        if lower == "hotkey":
+            print("Voice mode: on (hotkey to begin)")
+            return "hotkey"
+        if lower.startswith("forget memory"):
+            memory.clear()
+            print("Jarvis: Memory cleared.")
             continue
-
         answer = ask(user_text)
         print(f"Jarvis: {answer}\n")
 
-        if voice_on:
-            from voice import speak
-            speak(answer)
+
+def run_voice(mode):
+    # Heavy audio/Whisper imports happen only when voice mode is requested.
+    from voice import listen_utterance, speak, transcribe
+    from wake import HotkeyListener, wait_for_activation
+
+    confirm.set_announcer(speak)
+    hotkey_event = threading.Event()
+    hotkey = HotkeyListener(hotkey_event.set)
+    hotkey.start()
+    print("Voice mode. Press the hotkey or say 'Jarvis' followed by your request.")
+    print("Speak naturally; listening stops when you pause. Say 'text mode' or 'exit' anytime.\n")
+
+    try:
+        while True:
+            if mode == "hotkey" or hotkey_event.is_set():
+                hotkey_event.clear()
+                print("🎤 Listening...")
+                wav_path = listen_utterance(stop_event=hotkey_event, timeout_sec=8)
+                user_text = transcribe(wav_path)
+            else:
+                print("👂 Waiting for 'Jarvis'...")
+                source, command = wait_for_activation(hotkey_event)
+                if source == "hotkey":
+                    print("🎤 Listening...")
+                    user_text = transcribe(
+                        listen_utterance(stop_event=hotkey_event, timeout_sec=8)
+                    )
+                elif command:
+                    user_text = command  # the command came after the wake word
+                else:
+                    print("🎤 Go ahead...")
+                    user_text = transcribe(
+                        listen_utterance(stop_event=hotkey_event, timeout_sec=8)
+                    )
+
+            user_text = user_text.strip()
+            print(f"You: {user_text}")
+            if not user_text:
+                continue
+            lower = user_text.lower()
+            if lower in EXIT_WORDS:
+                return "exit"
+            if lower in TEXT_WORDS:
+                print("Text mode: on")
+                return "text"
+            if lower.startswith("forget memory"):
+                memory.clear()
+                speak("Memory cleared.")
+                continue
+
+            answer = ask(user_text)
+            print(f"Jarvis: {answer}\n")
+            speak(answer, stop_event=hotkey_event)
+    finally:
+        hotkey.stop()
+        confirm.set_announcer(None)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Jarvis personal assistant")
+    parser.add_argument("--mode", choices=["text", "wake", "hotkey"], default=None)
+    parser.add_argument("--text", action="store_true", help="start in typed-text mode")
+    parser.add_argument("--wake", action="store_true", help="start hands-free with the wake word")
+    parser.add_argument("--hotkey", action="store_true", help="start with global hotkey listening")
+    args = parser.parse_args(argv)
+
+    if args.text:
+        mode = "text"
+    elif args.wake:
+        mode = "wake"
+    elif args.hotkey:
+        mode = "hotkey"
+    else:
+        mode = args.mode or os.getenv("JARVIS_MODE", "text")
+
+    while mode in ("text", "wake", "hotkey"):
+        mode = run_text() if mode == "text" else run_voice(mode)
 
 
 if __name__ == "__main__":
