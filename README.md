@@ -28,6 +28,22 @@ flowchart TD
     A -->|answer string + durable facts| M
     M -->|speak answer in voice mode| V
     V -->|cached MP3 through gTTS and pygame| S([Speakers])
+
+    classDef user fill:#0969da,stroke:#0550ae,color:#ffffff;
+    classDef core fill:#8250df,stroke:#6639ba,color:#ffffff;
+    classDef voice fill:#bf8700,stroke:#9a6700,color:#ffffff;
+    classDef brain fill:#1a7f37,stroke:#116329,color:#ffffff;
+    classDef tools fill:#0e7490,stroke:#075985,color:#ffffff;
+    classDef data fill:#6e7781,stroke:#57606a,color:#ffffff;
+    classDef output fill:#bf3989,stroke:#a0216a,color:#ffffff;
+
+    class U user;
+    class M,A core;
+    class V,WK voice;
+    class L,MEM,G brain;
+    class T,P tools;
+    class N1,N2,W data;
+    class S output;
 ```
 
 `agent.py` never imports `voice.py`: voice is an optional layer around the text agent, and raw audio never reaches Groq — only transcribed text does. Memory writes are best-effort and never block an answer.
