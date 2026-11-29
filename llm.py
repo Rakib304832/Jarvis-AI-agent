@@ -64,6 +64,7 @@ def _history_to_openai(history):
                 "role": "assistant",
                 "content": text or None,
             }
+            # Omit tool_calls instead of setting it to None; Groq rejects null for that field.
             if tool_calls:
                 message["tool_calls"] = tool_calls
             messages.append(message)
