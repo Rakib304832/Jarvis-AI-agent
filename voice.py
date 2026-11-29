@@ -31,6 +31,16 @@ _WAKE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Backstop: if the model ever emits an "I can't generate audio" disclaimer,
+# don't read it aloud. The system prompt is the real fix.
+_META_AUDIO_RE = re.compile(
+    r"can(?:not|'t) (?:generate|produce|create) (?:actual )?audio"
+    r"|unable to (?:generate|produce|create) (?:actual )?audio"
+    r"|text-to-speech feature|please let your app|read my replies"
+    r"|অডিও তৈরি|টেক্সট-টু-স্পিচ",
+    re.IGNORECASE,
+)
+
 
 def _get_wake_model():
     """A tiny Whisper model is enough to spot the wake word in either language."""
@@ -179,7 +189,9 @@ def spoken_text(text):
     text = re.sub(r"(?m)^\s*[#>*]+\s*", "", text)
     text = re.sub(r"\*\*|__|\*|~", "", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:1200]
+    sentences = re.split(r"(?<=[.!?।])\s+", text)
+    sentences = [s.strip() for s in sentences if s.strip() and not _META_AUDIO_RE.search(s)]
+    return " ".join(sentences)[:1200]
 
 
 def _clean_tts_cache():

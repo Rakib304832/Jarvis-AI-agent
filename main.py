@@ -17,6 +17,16 @@ EXIT_WORDS = {"exit", "quit", "বাহির", "বের হও"}
 TEXT_WORDS = {"text", "text mode", "টেক্সট মোড"}
 
 
+def _speak_cue(message):
+    """Audible mode confirmation; only used from voice mode."""
+    try:
+        from voice import speak
+
+        speak(message)
+    except Exception as exc:
+        print(f"  (could not speak cue: {exc})")
+
+
 def run_text():
     confirm.set_announcer(None)
     print("Jarvis v2 is running. Type 'voice' for wake word mode, 'hotkey' for push-to-talk, 'exit' to quit.\n")
@@ -52,6 +62,7 @@ def run_voice(mode):
     hotkey.start()
     print("Voice mode. Press the hotkey or say 'Jarvis' followed by your request.")
     print("Speak naturally; listening stops when you pause. Say 'text mode' or 'exit' anytime.\n")
+    _speak_cue("Voice mode on")
 
     try:
         while True:
@@ -84,6 +95,7 @@ def run_voice(mode):
             if lower in EXIT_WORDS:
                 return "exit"
             if lower in TEXT_WORDS:
+                _speak_cue("Text mode on")
                 print("Text mode: on")
                 return "text"
             if lower.startswith("forget memory"):

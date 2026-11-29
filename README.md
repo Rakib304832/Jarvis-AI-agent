@@ -259,6 +259,9 @@ Voice mode is still an optional layer around the text agent. Start it with `pyth
 3. **Understanding:** the WAV is transcribed with the Whisper `small` model in Bengali or English, and the text goes to `ask()` exactly as if it had been typed.
 4. **Answering:** the answer is printed and passed to `speak()`, which cleans markdown, chooses `bn` or `en`, caches the gTTS MP3, and plays it with pygame. Pressing the hotkey while speaking stops playback (barge-in).
 5. **Approvals:** `main.py` injects `speak` into `confirm.py`, so a permission question is spoken aloud — but approval still requires a typed `y`/`n` within `JARVIS_APPROVAL_TIMEOUT` seconds.
+6. **Mode cues:** entering voice mode speaks "Voice mode on"; saying `text mode` speaks "Text mode on" once and then stays silent.
+
+The system prompt explicitly tells the model that the app handles text-to-speech, so it should never claim it cannot generate audio or ask you to enable TTS. `voice.spoken_text()` also drops such disclaimers as a safety net if they slip through.
 
 `main.py` imports `voice.py`/`wake.py` lazily because `voice.py` creates the Whisper `small` model at import time. Text-only sessions do not pay that startup cost. The agent, LLM adapter, and tools remain independent of audio.
 
