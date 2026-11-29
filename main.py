@@ -1,5 +1,10 @@
+import sys
+
 from dotenv import load_dotenv
 from agent import ask
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 load_dotenv()
 
@@ -13,7 +18,8 @@ def main():
             # In voice mode, speech is listened to and converted to text
             # voice.py loads a heavy model, so it is imported only when needed
             from voice import record, speech_to_text
-            user_text = speech_to_text(record())
+            wav_path = record()
+            user_text = speech_to_text(wav_path) if wav_path else ""
             print(f"You: {user_text}")
         else:
             user_text = input("You: ").strip()
