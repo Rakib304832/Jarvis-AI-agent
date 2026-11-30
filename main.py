@@ -31,7 +31,11 @@ def run_text():
     confirm.set_announcer(None)
     print("Jarvis v2 is running. Type 'voice' for wake word mode, 'hotkey' for push-to-talk, 'exit' to quit.\n")
     while True:
-        user_text = input("You: ").strip()
+        try:
+            user_text = input("You: ").strip()
+        except EOFError:
+            print()
+            return "exit"
         if not user_text:
             continue
         lower = user_text.lower()
