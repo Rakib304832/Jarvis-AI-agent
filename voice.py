@@ -36,6 +36,7 @@ _main_model = None
 _wake_model = None
 _vad = None
 _MODEL_LOCK = threading.Lock()
+_WAKE_MODEL_LOCK = threading.Lock()
 _VAD_LOCK = threading.Lock()
 
 # Cached speech files live in the OS temp folder, never in the repository.
@@ -191,10 +192,25 @@ def warm_up():
             pass
 
 
-_WAKE_RE = re.compile(
+_DEFAULT_WAKE_RE = re.compile(
     r"(?:hey|hi|ok|okay|ওকে)?\s*(?:\bjar(?:vis)?\b|জার্ভি(?:স|জ)?|জারভি(?:স|জ)?)",
     re.IGNORECASE,
 )
+_WAKE_RE_CACHE = {}
+
+
+def _wake_regex():
+    """Wake-word pattern; JARVIS_WAKE_WORD overrides the default 'jarvis'."""
+    word = (os.getenv("JARVIS_WAKE_WORD", "jarvis") or "").strip()
+    if not word or word.lower() == "jarvis":
+        return _DEFAULT_WAKE_RE
+    if word not in _WAKE_RE_CACHE:
+        escaped = re.escape(word)
+        core = rf"(?<!\w){escaped}(?!\w)" if word.isascii() else escaped
+        _WAKE_RE_CACHE[word] = re.compile(
+            rf"(?:hey|hi|ok|okay|ওকে)?\s*{core}", re.IGNORECASE
+        )
+    return _WAKE_RE_CACHE[word]
 
 # Backstop: if the model ever emits an "I can't generate audio" disclaimer,
 # don't read it aloud. The system prompt is the real fix.
@@ -211,12 +227,14 @@ def _get_wake_model():
     """A tiny Whisper model is enough to spot the wake word in either language."""
     global _wake_model
     if _wake_model is None:
-        name = os.getenv("JARVIS_WAKE_MODEL", "tiny")
-        try:
-            _wake_model = WhisperModel(name, device="cpu", compute_type="int8")
-        except Exception as exc:
-            print(f"  Wake model '{name}' unavailable ({exc}); using the main model.")
-            _wake_model = _get_main_model()
+        with _WAKE_MODEL_LOCK:
+            if _wake_model is None:
+                name = os.getenv("JARVIS_WAKE_MODEL", "tiny")
+                try:
+                    _wake_model = WhisperModel(name, device="cpu", compute_type="int8")
+                except Exception as exc:
+                    print(f"  Wake model '{name}' unavailable ({exc}); using the main model.")
+                    _wake_model = _get_main_model()
     return _wake_model
 
 
@@ -360,7 +378,7 @@ def transcribe(wav_path, short=False):
 
 def contains_wake_word(text):
     """Return (matched, text_without_wake_word)."""
-    match = _WAKE_RE.search(text or "")
+    match = _wake_regex().search(text or "")
     if not match:
         return False, text or ""
     remainder = text[: match.start()] + " " + text[match.end() :]

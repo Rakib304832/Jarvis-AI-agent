@@ -55,7 +55,8 @@ flowchart TD
 | `main.py` | Terminal/voice mode switch and state loop; reads typed or spoken input, calls `ask()`, prints the answer, and speaks it in voice mode. | `agent.py`, `voice.py`, `wake.py`, `confirm.py`, `memory.py` | The user, by running `python main.py` |
 | `agent.py` | Runs the tool-use loop, keeps a bounded recent-turn history, adds memory context, and returns the final text for one user turn. | `llm.py`, `tools.py`, `memory.py` | `main.py` |
 | `llm.py` | Owns the shared Groq client adapter, the `MODEL` name, and the `SYSTEM` prompt; converts between the agent's block format and Groq's OpenAI-compatible format. | No project files; uses `openai` and `python-dotenv`, and sends requests to the Groq API | `agent.py`, `memory.py` |
-| `tools.py` | Declares `TOOL_SCHEMAS`, implements `web_search`, `read_file`, `write_file`, and `run_code`, and dispatches tool calls; it also owns the workspace boundary. | `confirm.py`; uses `tavily-python` and lazily `ddgs` | `agent.py` |
+| `tools.py` | Declares `TOOL_SCHEMAS`, implements `web_search`, `read_file`, `write_file`, and `run_code`, and dispatches tool calls; it also owns the workspace boundary. | `confirm.py`, `_sandbox_runner.py`; uses `tavily-python` and lazily `ddgs` | `agent.py` |
+| `_sandbox_runner.py` | Executes generated scripts with an audit hook that limits writes to `workspace/`, reads to the workspace/Python installation, and blocks network/process access. | No project files; uses `runpy` and `sys.addaudithook` | `tools.py` (`run_code`) |
 | `confirm.py` | Asks a keyboard `y`/`n` question before a file is written or code is run; can also speak the question through an injected announcer. | No project files; uses `input()`/`msvcrt` | `tools.py` (`write_file`, `run_code`), `main.py` |
 | `voice.py` | Streams microphone audio with VAD, transcribes with `faster-whisper`, spots the wake word with a tiny model, and speaks replies with cached gTTS audio and pygame. | No project files; uses `sounddevice`, `numpy`, `soundfile`, `faster_whisper`, `gTTS`, `pygame-ce`, optional `silero-vad` | `main.py`, `wake.py` |
 | `wake.py` | Global hotkey listener (`pynput`) and wake-word loop that returns the command spoken after "Jarvis". | `voice.py` | `main.py` |
@@ -63,7 +64,7 @@ flowchart TD
 | `requirements.txt` | Lists the Python libraries the project needs, including `pynput` and `silero-vad`. | No project files | `python -m pip install -r requirements.txt` |
 | `.env.example` | Template for keys and voice/memory settings (`JARVIS_MODE`, `JARVIS_HOTKEY`, `JARVIS_SILENCE_MS`, etc.). | No project files | The user, during setup |
 | `.gitignore` | Keeps `.env`, `venv/`, `workspace/`, `memory/`, `logs/`, caches, and audio files out of git. | No project files | Git |
-| `workspace/` | The only directory Jarvis is allowed to read from or write to; created by `tools.py` on import. | No project files | `tools.py` |
+| `workspace/` | The only user-data directory Jarvis tools may read from or write to (generated scripts may also import from the Python installation); created by `tools.py` on import. | No project files | `tools.py` |
 | `README.md` | This documentation; it explains the flow, the code, setup, security, and limitations. | No project files | Readers of the repository |
 
 ## 4. Details of each file
@@ -222,7 +223,7 @@ flowchart TD
 
 ### requirements.txt
 
-Declares `openai`, `tavily-python`, `ddgs`, `python-dotenv`, `faster-whisper`, `sounddevice`, `numpy`, `soundfile`, `gTTS`, `pygame-ce`, `pynput`, and `silero-vad`. `pygame-ce` provides the same `import pygame` API and has wheels for newer Python versions. `pynput` supplies the global hotkey; `silero-vad` improves speech-boundary detection (the code falls back to a volume threshold if it cannot load). No versions are pinned.
+Declares `openai`, `tavily-python`, `ddgs`, `python-dotenv`, `faster-whisper`, `sounddevice`, `numpy`, `soundfile`, `gTTS`, `pygame-ce`, `pynput`, and `silero-vad`, pinned to the versions tested with this release so library drift does not silently break startup. `pygame-ce` provides the same `import pygame` API and has wheels for newer Python versions. `pynput` supplies the global hotkey; `silero-vad` improves speech-boundary detection (the code falls back to a volume threshold if it cannot load).
 
 ### .env.example
 
@@ -290,7 +291,7 @@ The system prompt explicitly tells the model that the app handles text-to-speech
 
 - **Folder boundary**: `WORKSPACE = Path(__file__).parent / "workspace"` and `_safe_path()` call `.resolve()` so `read_file`, `write_file`, and `run_code` stay inside `workspace/`; paths such as `../secret.txt` are rejected with `ValueError`.
 - **Human permission**: `write_file` and `run_code` call `confirm.ask_permission()` before touching the filesystem or starting a process. A refusal returns a plain string and changes nothing.
-- **Execution limits**: `run_code` uses `subprocess.run` with an argument list (no `shell=True`), sets `cwd=WORKSPACE`, captures output, and applies `timeout=30`. This is not a full operating-system sandbox.
+- **Execution sandbox**: `run_code` now runs scripts through `_sandbox_runner.py`, which installs a Python audit hook before executing the generated file. Writes are limited to `workspace/`; reads are limited to `workspace/` and the Python installation (so imports still work); network calls and starting child processes are blocked. It also uses `subprocess.run` with an argument list (no `shell=True`), `cwd=WORKSPACE`, captured output, and `timeout=30`. This is a strong guard against accidental or casual misuse, but it is not a full operating-system sandbox (native code could still bypass Python's audit hooks).
 - **Errors returned to the model**: `dispatch()` catches exceptions and returns `"Error: ..."` as a tool result. The model can see what went wrong and try a different filename or tool instead of the assistant crashing.
 - **Secrets out of source**: `GROQ_API_KEY` is required by `llm.py`; `TAVILY_API_KEY` is optional and used by `tools.py`. Both are read from `.env` via `load_dotenv()`, and `.env` is listed in `.gitignore`. No key is stored in code or in `.env.example`.
 
@@ -356,15 +357,15 @@ Groq's published free limits (November 2026) for `qwen/qwen3.8-27b`, `openai/gpt
 - `max_tokens=1024` caps each Groq response, and any `stop_reason` other than `"tool_use"` (for example a token limit) is treated as a final answer, possibly truncated.
 - `dispatch()` catches all `Exception`s broadly, so tracebacks are hidden and the model receives only `"Error: ..."`; this can hide bugs and cause retries.
 - `web_search` tolerates missing `results`, `title`, `content`, or `body`, but an empty or unexpectedly shaped response yields an empty string rather than a useful error.
-- `run_code` executes with the privileges of the user running Jarvis. `_safe_path()` and `confirm.py` reduce risk but do not isolate the process from the operating system, environment variables, disk, or network; `timeout=30` limits wall-clock time only.
+- `run_code` executes with the privileges of the user running Jarvis. `_safe_path()`, `confirm.py`, and the audit-hook sandbox reduce risk but do not provide full OS isolation from native code or environment variables; `timeout=30` limits wall-clock time only.
 - `run_code` leaves the generated script in `workspace/` after execution; nothing deletes it.
 - `pygame.mixer.init()` is deferred to `speak()`, so text-only mode no longer needs an audio device, but speaking will still fail on a machine without one; `sounddevice`, `pynput`, and `pygame-ce` can also need extra setup or permissions on Windows.
 - Windows microphone failures such as `PaErrorCode -9999` / `MME error 1` are usually a busy device, blocked microphone permission, or a driver that rejects 16 kHz. `voice.py` automatically retries other host APIs, devices, and native rates (resampling to 16 kHz), and prints the chosen device. Run `python main.py --list-audio` to see indexes, then set `JARVIS_AUDIO_DEVICE`, `JARVIS_AUDIO_RATE`, or `JARVIS_AUDIO_HOSTAPI` in `.env` to force one. Close apps using the mic exclusively and allow Python microphone access in Windows privacy settings if all attempts fail.
-- Wake word spotting runs continuously while in wake mode and can misfire on similar-sounding words; the global hotkey is the reliable fallback. Background speech that does not contain the wake word is ignored.
+- Wake word spotting runs continuously while in wake mode and can misfire on similar-sounding words; the global hotkey is the reliable fallback. `JARVIS_WAKE_WORD` now changes the word that is actually detected (default `jarvis`, which also matches the Bengali spellings); background speech without the wake word is ignored.
 - Using speakers and a microphone together can cause echo; headphones are recommended. VAD sensitivity (`JARVIS_SILENCE_MS`, `JARVIS_LISTEN_TIMEOUT`) may need tuning for your room.
 - Recorded WAV files and cached MP3s live in the temp folder and are not deleted immediately; the MP3 cache is capped at 30 files.
 - Replies are spoken only in voice modes; in text mode the answer is printed but not spoken.
-- This checkout has a nested layout: the source files are inside the `jarvis/` git repository, while the parent folder tracks `jarvis` as a gitlink without a `.gitmodules` entry. Commits and the push described here apply to the inner repository; the parent gitlink is not updated by them.
+- This checkout has a nested layout: the source files are inside the `jarvis/` git repository, while the parent folder tracks `jarvis` as a gitlink without a `.gitmodules` entry. Commits and pushes apply to the inner repository. The `main.py` one level above `jarvis/` is only a local launcher that reuses the inner venv; it is not part of the GitHub repo and is not needed after cloning (run `python main.py` from the cloned repo root instead).
 
 ## 10. Next steps
 

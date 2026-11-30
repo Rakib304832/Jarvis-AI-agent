@@ -57,8 +57,20 @@ def run_voice(mode):
     from wake import HotkeyListener, wait_for_activation
 
     confirm.set_announcer(speak)
-    hotkey_event = threading.Event()
-    hotkey = HotkeyListener(hotkey_event.set)
+    # Two events: one asks for a new command, the other only interrupts audio.
+    # Keeping them separate stops a barge-in press from being consumed twice.
+    activation = threading.Event()
+    interrupt = threading.Event()
+
+    def _on_hotkey():
+        activation.set()
+        interrupt.set()
+
+    def _clear_hotkey():
+        activation.clear()
+        interrupt.clear()
+
+    hotkey = HotkeyListener(_on_hotkey)
     hotkey.start()
     print("Voice mode. Press the hotkey or say 'Jarvis' followed by your request.")
     print("Speak naturally; listening stops when you pause. Say 'text mode' or 'exit' anytime.\n")
@@ -67,26 +79,31 @@ def run_voice(mode):
 
     try:
         while True:
-            if mode == "hotkey" or hotkey_event.is_set():
-                hotkey_event.clear()
+            if mode == "hotkey" or activation.is_set():
+                _clear_hotkey()
                 print("🎤 Listening...")
-                wav_path = listen_utterance(stop_event=hotkey_event, timeout_sec=8)
+                wav_path = listen_utterance(stop_event=interrupt, timeout_sec=8)
+                if interrupt.is_set():
+                    continue
                 user_text = transcribe(wav_path)
             else:
                 print("👂 Waiting for 'Jarvis'...")
-                source, command = wait_for_activation(hotkey_event)
+                source, command = wait_for_activation(activation)
                 if source == "hotkey":
+                    _clear_hotkey()
                     print("🎤 Listening...")
-                    user_text = transcribe(
-                        listen_utterance(stop_event=hotkey_event, timeout_sec=8)
-                    )
+                    wav_path = listen_utterance(stop_event=interrupt, timeout_sec=8)
+                    if interrupt.is_set():
+                        continue
+                    user_text = transcribe(wav_path)
                 elif command:
                     user_text = command  # the command came after the wake word
                 else:
                     print("🎤 Go ahead...")
-                    user_text = transcribe(
-                        listen_utterance(stop_event=hotkey_event, timeout_sec=8)
-                    )
+                    wav_path = listen_utterance(stop_event=interrupt, timeout_sec=8)
+                    if interrupt.is_set():
+                        continue
+                    user_text = transcribe(wav_path)
 
             user_text = user_text.strip()
             print(f"You: {user_text}")
@@ -106,7 +123,7 @@ def run_voice(mode):
 
             answer = ask(user_text)
             print(f"Jarvis: {answer}\n")
-            speak(answer, stop_event=hotkey_event)
+            speak(answer, stop_event=interrupt)
     finally:
         hotkey.stop()
         confirm.set_announcer(None)

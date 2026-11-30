@@ -13,7 +13,7 @@ def set_announcer(callback):
 
 def _read_timed(prompt, timeout):
     """Windows keyboard reader with a timeout; falls back to plain input elsewhere."""
-    print(f"⚠️  {prompt}", end="", flush=True)
+    print(f"[approval] {prompt}", end="", flush=True)
     try:
         import msvcrt
     except ImportError:
@@ -52,7 +52,7 @@ def ask_permission(question: str) -> bool:
         if timeout > 0 and sys.stdin.isatty():
             answer = _read_timed(prompt, timeout)
         else:
-            answer = input(f"⚠️  {prompt}").strip().lower()
+            answer = input(f"[approval] {prompt}").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return False
     return answer in ("y", "yes")

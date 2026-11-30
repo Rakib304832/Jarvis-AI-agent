@@ -6,9 +6,11 @@ from dotenv import load_dotenv
 from tavily import TavilyClient
 from confirm import ask_permission
 
-# All file operations are restricted to this folder, so Jarvis cannot touch other files
+# File operations are restricted to this folder. Generated scripts run through
+# _sandbox_runner.py so they cannot write outside it, use the network, or spawn processes.
 WORKSPACE = Path(__file__).parent / "workspace"
 WORKSPACE.mkdir(exist_ok=True)
+SANDBOX_RUNNER = Path(__file__).parent / "_sandbox_runner.py"
 
 load_dotenv()
 
@@ -49,7 +51,7 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "run_code",
-        "description": "Writes a Python script inside workspace and runs it. The user's permission is asked first.",
+        "description": "Writes a sandboxed Python script inside workspace and runs it. The script can only write inside workspace and cannot use the network or start processes. The user's permission is asked first.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -105,7 +107,7 @@ def run_code(filename: str, code: str) -> str:
         return "The user did not grant permission, so the code was not run."
     path.write_text(code, encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, str(path)],
+        [sys.executable, str(SANDBOX_RUNNER), str(WORKSPACE), str(path)],
         cwd=WORKSPACE,
         capture_output=True,
         text=True,
@@ -115,7 +117,7 @@ def run_code(filename: str, code: str) -> str:
     return f"Exit code: {result.returncode}\n{output}" if output else f"Exit code: {result.returncode}"
 
 
-# A lookup table from name to the real function; Claude names the tool, and this maps it to the function
+# A lookup table from name to the real function; the model names the tool, and this maps it to the function
 TOOL_FUNCTIONS = {
     "web_search": web_search,
     "read_file": read_file,
@@ -125,7 +127,7 @@ TOOL_FUNCTIONS = {
 
 
 def dispatch(name: str, args: dict) -> str:
-    # If a tool fails, the error text is returned so Claude can see it and try to fix things itself
+    # If a tool fails, the error text is returned so the model can see it and try to fix things itself
     try:
         return TOOL_FUNCTIONS[name](**args)
     except Exception as e:
